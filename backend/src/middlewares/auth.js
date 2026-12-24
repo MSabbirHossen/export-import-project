@@ -3,44 +3,49 @@ import User from "../models/User.js";
 import { sendError } from "../utils/response.js";
 import { normalizeRole } from "../utils/roles.js";
 
-// Verify Firebase JWT Token and attach database user profile (if exists)
+const isAdminUser = (token) =>
+  token.admin === true ||
+  (process.env.ADMIN_UIDS || "")
+    .split(",")
+    .map((uid) => uid.trim())
+    .includes(token.uid);
+
+// Verifies the Firebase ID token and attaches the stored profile, if any.
 const verifyAuth = async (req, res, next) => {
+  const header = req.headers.authorization;
+
+  if (!header?.startsWith("Bearer ")) {
+    return sendError(res, "Sign in to continue", 401);
+  }
+
+  let token;
   try {
-    const authHeader = req.headers.authorization;
+    token = await verifyToken(header.slice(7));
+  } catch {
+    return sendError(res, "Your session has expired. Sign in again.", 401);
+  }
 
-    if (!authHeader || !authHeader.startsWith("Bearer ")) {
-      return sendError(res, "No authorization token provided", 401);
+  try {
+    const profile = await User.findOne({ uid: token.uid }).lean();
+
+    if (profile?.isActive === false) {
+      return sendError(res, "This account has been deactivated", 403);
     }
 
-    const token = authHeader.substring(7); // Remove 'Bearer ' prefix
-
-    const decodedToken = await verifyToken(token);
-
-    // Attach firebase user info to request
     req.user = {
-      uid: decodedToken.uid,
-      email: decodedToken.email,
-      displayName: decodedToken.name || decodedToken.email || "User",
-      photoURL: decodedToken.picture || null,
+      uid: token.uid,
+      email: token.email,
+      emailVerified: token.email_verified === true,
+      displayName: token.name || token.email || "User",
+      photoURL: token.picture || null,
+      isAdmin: isAdminUser(token),
+      profile,
+      role: normalizeRole(profile?.role) || "importer",
     };
-
-    // Try to attach DB user profile (role, etc.) if exists
-    try {
-      const dbUser = await User.findOne({ uid: req.user.uid }).lean();
-      if (dbUser) {
-        req.user.db = dbUser;
-        req.user.role = normalizeRole(dbUser.role) || "importer";
-      } else {
-        req.user.role = "importer"; // safest default until a profile exists
-      }
-    } catch (err) {
-      // Non-fatal - proceed with token info
-      req.user.role = "importer";
-    }
-
     next();
   } catch (error) {
-    return sendError(res, `Authentication failed: ${error.message}`, 401);
+    // A database fault must not silently downgrade someone's role.
+    next(error);
   }
 };
 

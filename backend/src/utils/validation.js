@@ -6,6 +6,9 @@ const trimString = (str) => {
   return str.trim().substring(0, 1000); // Max 1000 chars
 };
 
+// Trim to a maximum length; anything that is not a string becomes ""
+const cleanText = (value, max) => trimString(value).substring(0, max).trim();
+
 // Validate and sanitize email
 const validateEmail = (email) => {
   const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -16,6 +19,7 @@ const validateEmail = (email) => {
 // Validate URL
 const validateURL = (url) => {
   try {
+    if (typeof url !== "string" || url.length > 2048) return null;
     if (!url.startsWith("http://") && !url.startsWith("https://")) {
       return null;
     }
@@ -60,13 +64,43 @@ const validateRating = (rating) => {
 
 // Validate product quantity
 const validateQuantity = (qty) => {
+  if (qty === null || qty === "" || typeof qty === "object") return null;
   return validateInteger(qty, 1000000, 0);
+};
+
+// An order must be for at least one unit
+const validateOrderQuantity = (qty) =>
+  typeof qty === "number" || typeof qty === "string"
+    ? validateInteger(qty, 1000000, 1)
+    : null;
+
+// Validate ISO 4217 style currency code
+const validateCurrency = (currency) => {
+  const code = trimString(currency).toUpperCase();
+  return /^[A-Z]{3}$/.test(code) ? code : null;
+};
+
+// Flat key/value map. Keys that MongoDB treats as operators or paths are refused.
+const validateSpecifications = (specs) => {
+  if (specs === null || typeof specs !== "object" || Array.isArray(specs)) {
+    return null;
+  }
+  const entries = Object.entries(specs);
+  if (entries.length > 30) return null;
+
+  const clean = {};
+  for (const [key, value] of entries) {
+    if (!/^[^$.]{1,50}$/.test(key) || key === "__proto__") return null;
+    if (!["string", "number", "boolean"].includes(typeof value)) return null;
+    clean[key] = typeof value === "string" ? value.trim().slice(0, 200) : value;
+  }
+  return clean;
 };
 
 // Validate price
 const validatePrice = (price) => {
   const parsed = parseFloat(price);
-  if (isNaN(parsed) || parsed < 0 || !isFinite(parsed)) {
+  if (isNaN(parsed) || parsed < 0 || parsed > 1e9) {
     return null;
   }
   return Math.round(parsed * 100) / 100; // Round to 2 decimals
@@ -120,23 +154,11 @@ const validateObjectId = (id) => {
   return id;
 };
 
-// Sanitize object (remove extra fields, trim strings)
-const sanitizeObject = (obj, allowedFields) => {
-  const sanitized = {};
-  for (const field of allowedFields) {
-    if (field in obj) {
-      const value = obj[field];
-      if (typeof value === "string") {
-        sanitized[field] = trimString(value).replace(/<[^>]*>/g, "");
-      } else {
-        sanitized[field] = value;
-      }
-    }
-  }
-  return sanitized;
-};
-
 export {
+  cleanText,
+  validateOrderQuantity,
+  validateCurrency,
+  validateSpecifications,
   trimString,
   validateEmail,
   validateURL,
@@ -150,5 +172,4 @@ export {
   validatePhone,
   validateRole,
   validateObjectId,
-  sanitizeObject,
 };

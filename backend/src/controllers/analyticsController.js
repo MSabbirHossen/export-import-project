@@ -19,6 +19,11 @@ import {
   importsToCSV,
   generateReportData,
 } from "../utils/analytics.js";
+import {
+  buildImportFilter,
+  buildProductFilter,
+  sanitizeQueryParams,
+} from "../utils/filterAndPaginate.js";
 import Product from "../models/Product.js";
 import Import from "../models/Import.js";
 
@@ -111,12 +116,14 @@ export const getImportTrendsAnalytics = async (req, res, next) => {
       return sendError(res, "interval must be day, week, or month", 400);
     }
 
-    const trends = await getImportTrends(
-      new Date(fromDate),
-      new Date(toDate),
-      interval,
-    );
-    sendSuccess(res, `Import trends retrieved (${interval}ly)`, trends);
+    const from = new Date(fromDate);
+    const to = new Date(toDate);
+    if (Number.isNaN(from.getTime()) || Number.isNaN(to.getTime())) {
+      return sendError(res, "fromDate and toDate must be valid dates", 400);
+    }
+
+    const trends = await getImportTrends(from, to, interval);
+    sendSuccess(res, `Import trends retrieved by ${interval}`, trends);
   } catch (error) {
     next(error);
   }
@@ -216,17 +223,11 @@ export const getDashboardAnalytics = async (req, res, next) => {
  */
 export const exportProductsToCSV = async (req, res, next) => {
   try {
-    const { category, minPrice, maxPrice, minRating } = req.query;
-
-    const filter = {};
-    if (category) filter.category = new RegExp(category, "i");
-    if (minPrice)
-      filter.price = { ...filter.price, $gte: parseFloat(minPrice) };
-    if (maxPrice)
-      filter.price = { ...filter.price, $lte: parseFloat(maxPrice) };
-    if (minRating) filter.rating = { $gte: parseFloat(minRating) };
-
-    const products = await Product.find(filter).lean();
+    const filter = buildProductFilter(sanitizeQueryParams(req.query));
+    const products = await Product.find(filter)
+      .sort({ createdAt: -1 })
+      .limit(1000)
+      .lean();
     const csvData = productsToCSV(products);
 
     res.setHeader("Content-Type", "text/csv");
@@ -243,23 +244,12 @@ export const exportProductsToCSV = async (req, res, next) => {
 export const exportImportsToCSV = async (req, res, next) => {
   try {
     const userId = req.user.uid;
-    const { status, fromDate, toDate } = req.query;
+    const filter = {
+      ...buildImportFilter(sanitizeQueryParams(req.query)),
+      importerId: userId,
+    };
 
-    const filter = { importerId: userId };
-    if (status) filter.status = status;
-    if (fromDate || toDate) {
-      filter.createdAt = {};
-      if (fromDate) filter.createdAt.$gte = new Date(fromDate);
-      if (toDate) {
-        const date = new Date(toDate);
-        date.setHours(23, 59, 59, 999);
-        filter.createdAt.$lte = date;
-      }
-    }
-
-    const imports = await Import.find(filter)
-      .populate("productId", "name")
-      .lean();
+    const imports = await Import.find(filter).sort({ createdAt: -1 }).lean();
 
     const csvData = importsToCSV(imports);
 

@@ -11,7 +11,6 @@ const notificationSchema = new mongoose.Schema(
     recipientId: {
       type: String, // Firebase UID
       required: true,
-      index: true,
     },
 
     // Notification type
@@ -21,6 +20,7 @@ const notificationSchema = new mongoose.Schema(
         "import_confirmed",
         "import_shipped",
         "import_delivered",
+        "import_cancelled",
         "product_available",
         "product_price_changed",
         "stock_low",
@@ -29,7 +29,6 @@ const notificationSchema = new mongoose.Schema(
         "message",
       ],
       required: true,
-      index: true,
     },
 
     // Title
@@ -60,7 +59,6 @@ const notificationSchema = new mongoose.Schema(
     isRead: {
       type: Boolean,
       default: false,
-      index: true,
     },
 
     // Read at timestamp
@@ -76,7 +74,6 @@ const notificationSchema = new mongoose.Schema(
     // Additional data
     data: mongoose.Schema.Types.Mixed,
 
-    // Expiry (notifications auto-delete after 30 days)
   },
   {
     timestamps: { createdAt: "createdAt", updatedAt: "updatedAt" },
@@ -86,8 +83,6 @@ const notificationSchema = new mongoose.Schema(
 // Indexes
 notificationSchema.index({ recipientId: 1, isRead: 1 });
 notificationSchema.index({ recipientId: 1, createdAt: -1 });
-notificationSchema.index({ type: 1, createdAt: -1 });
-notificationSchema.index({ isRead: 1 });
 
 // TTL Index - automatically delete after 30 days
 notificationSchema.index({ createdAt: 1 }, { expireAfterSeconds: 2592000 });

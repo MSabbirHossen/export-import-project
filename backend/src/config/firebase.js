@@ -1,73 +1,32 @@
-import admin from "firebase-admin";
+import { cert, getApps, initializeApp } from "firebase-admin/app";
+import { getAuth } from "firebase-admin/auth";
 
-const initializeFirebase = () => {
-  try {
-    // Check if Firebase is already initialized
-    if (admin.apps.length > 0) {
-      console.log("✅ Firebase Admin SDK already initialized");
-      return admin;
+export const initializeFirebase = () => {
+  if (getApps().length > 0) return;
+
+  const projectId = process.env.FIREBASE_PROJECT_ID;
+
+  // The Auth emulator issues unsigned tokens, so it must never be reachable
+  // from a production deployment.
+  if (process.env.FIREBASE_AUTH_EMULATOR_HOST) {
+    if (process.env.NODE_ENV === "production") {
+      throw new Error("FIREBASE_AUTH_EMULATOR_HOST must not be set in production");
     }
-
-    // Build service account from environment variables. Do NOT read files.
-    const projectId = process.env.FIREBASE_PROJECT_ID;
-    const privateKey = process.env.FIREBASE_PRIVATE_KEY
-      ? process.env.FIREBASE_PRIVATE_KEY.replace(/\\n/g, "\n")
-      : undefined;
-    const clientEmail = process.env.FIREBASE_CLIENT_EMAIL;
-
-    if (!projectId || !privateKey || !clientEmail) {
-      throw new Error(
-        "Missing Firebase Admin credentials in environment variables. Ensure FIREBASE_PROJECT_ID, FIREBASE_PRIVATE_KEY and FIREBASE_CLIENT_EMAIL are set",
-      );
-    }
-
-    const serviceAccount = {
-      projectId,
-      privateKey,
-      clientEmail,
-    };
-
-    admin.initializeApp({
-      credential: admin.credential.cert(serviceAccount),
-    });
-
-    console.log("✅ Firebase Admin SDK initialized successfully");
-    return admin;
-  } catch (error) {
-    console.error("❌ Firebase Admin SDK initialization error:", error.message);
-    throw error;
+    initializeApp({ projectId });
+    return;
   }
+
+  const privateKey = process.env.FIREBASE_PRIVATE_KEY?.replace(/\\n/g, "\n");
+  const clientEmail = process.env.FIREBASE_CLIENT_EMAIL;
+
+  if (!projectId || !privateKey || !clientEmail) {
+    throw new Error(
+      "Missing Firebase Admin credentials. Set FIREBASE_PROJECT_ID, FIREBASE_PRIVATE_KEY and FIREBASE_CLIENT_EMAIL",
+    );
+  }
+
+  initializeApp({ credential: cert({ projectId, privateKey, clientEmail }) });
 };
 
-const verifyToken = async (token) => {
-  try {
-    const decodedToken = await admin.auth().verifyIdToken(token);
-
-    // Basic checks - ensure token audience/project matches
-    const projectId = process.env.FIREBASE_PROJECT_ID;
-    if (projectId) {
-      const aud = decodedToken.aud || decodedToken.audience;
-      const iss = decodedToken.iss || decodedToken.issuer;
-      if (
-        aud &&
-        aud !== projectId &&
-        aud !== `${projectId}@appspot.gserviceaccount.com`
-      ) {
-        throw new Error("Token audience mismatch");
-      }
-
-      if (iss && !iss.includes(projectId)) {
-        // allow tokens where issuer contains projectId
-        // some tokens may not include issuer in same format; this is a best-effort check
-        console.warn("Token issuer does not include expected project id");
-      }
-    }
-
-    return decodedToken;
-  } catch (error) {
-    throw new Error(`Invalid or expired token: ${error.message}`);
-  }
-};
-
-export { initializeFirebase, verifyToken };
-export default admin;
+// verifyIdToken checks the signature, expiry, audience and issuer.
+export const verifyToken = (token) => getAuth().verifyIdToken(token);

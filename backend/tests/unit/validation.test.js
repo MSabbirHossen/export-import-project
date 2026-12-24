@@ -10,7 +10,6 @@ import {
   validatePrice,
   validateRole,
   validateObjectId,
-  sanitizeObject,
 } from "../../src/utils/validation.js";
 
 describe("Validation Utility Tests", () => {
@@ -148,27 +147,6 @@ describe("Validation Utility Tests", () => {
       expect(validateRole("")).toBeNull();
     });
   });
-
-  describe("sanitizeObject", () => {
-    test("should sanitize HTML in object values", () => {
-      const obj = {
-        name: '<script>alert("xss")</script>',
-        description: "Normal text",
-      };
-      const result = sanitizeObject(obj, ["name", "description"]);
-      expect(result.name).not.toContain("<script>");
-    });
-
-    test("should only sanitize whitelisted fields", () => {
-      const obj = {
-        name: "<b>Bold</b>",
-        price: 100,
-      };
-      const result = sanitizeObject(obj, ["price"]);
-      expect(result.price).toBe(100);
-    });
-  });
-
   describe("validatePhone", () => {
     test("should validate phone number", () => {
       expect(validatePhone("+8801712345678")).toBe("+8801712345678");

@@ -1,27 +1,21 @@
-// Role-based authorization middleware
+import { sendError } from "../utils/response.js";
 import { canAccessRole } from "../utils/roles.js";
 
-const requireRole = (allowedRoles = []) => {
-  return (req, res, next) => {
-    try {
-      const userRole = req.user?.role || req.user?.db?.role || "importer";
+export const requireRole = (allowedRoles) => (req, res, next) =>
+  allowedRoles.some((role) => canAccessRole(req.user?.role, role))
+    ? next()
+    : sendError(
+        res,
+        `This needs an ${allowedRoles.join(" or ")} account. You can change your role in your profile.`,
+        403,
+      );
 
-      if (!allowedRoles || allowedRoles.length === 0) return next();
+export const requireAdmin = (req, res, next) =>
+  req.user?.isAdmin ? next() : sendError(res, "Admins only", 403);
 
-      if (allowedRoles.some((role) => canAccessRole(userRole, role))) {
-        return next();
-      }
-
-      return res.status(403).json({
-        success: false,
-        message: "Forbidden: insufficient permissions",
-      });
-    } catch (err) {
-      return res
-        .status(500)
-        .json({ success: false, message: "Authorization error" });
-    }
-  };
-};
-
-export { requireRole };
+// Opt-in, so accounts created before verification emails keep working until
+// REQUIRE_VERIFIED_EMAIL is switched on.
+export const requireVerifiedEmail = (req, res, next) =>
+  process.env.REQUIRE_VERIFIED_EMAIL !== "true" || req.user?.emailVerified
+    ? next()
+    : sendError(res, "Verify your email address first", 403);

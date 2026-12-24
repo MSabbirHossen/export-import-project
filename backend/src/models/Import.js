@@ -1,71 +1,49 @@
 import mongoose from "mongoose";
 
+export const IMPORT_STATUSES = [
+  "pending",
+  "confirmed",
+  "shipped",
+  "delivered",
+  "cancelled",
+];
+
 const importSchema = new mongoose.Schema(
   {
     productId: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "Product",
-      required: [true, "Product ID is required"],
-    },
-    importerId: {
-      type: String,
-      required: [true, "Importer ID (Firebase UID) is required"],
-    },
-    importerEmail: {
-      type: String,
-      required: [true, "Importer email is required"],
-      trim: true,
-    },
-    quantity: {
-      type: Number,
-      required: [true, "Import quantity is required"],
-      min: [1, "Quantity must be at least 1"],
-    },
-    productName: {
-      type: String,
       required: true,
     },
-    productPrice: {
-      type: Number,
-      required: true,
-    },
-    totalPrice: {
-      type: Number,
-      default: function () {
-        return this.quantity * this.productPrice;
-      },
-    },
-    status: {
-      type: String,
-      enum: ["pending", "confirmed", "shipped", "delivered"],
-      default: "pending",
-    },
+    exporterId: String, // Firebase UID; missing on imports made before v2
+    importerId: { type: String, required: true }, // Firebase UID
+    importerEmail: { type: String, required: true, trim: true },
+    importerName: String,
+    quantity: { type: Number, required: true, min: 1 },
+
+    // Copied from the product when the import is made, so later edits to the
+    // product do not change what was agreed.
+    productName: { type: String, required: true },
+    productPrice: { type: Number, required: true, min: 0 },
+    currency: { type: String, default: "USD" },
+    unit: { type: String, default: "unit" },
+    totalPrice: { type: Number, min: 0 },
+
+    status: { type: String, enum: IMPORT_STATUSES, default: "pending" },
   },
-  {
-    timestamps: true,
-    indexes: [
-      { importerId: 1 }, // Filter by importer
-      { productId: 1 }, // Filter by product
-      { createdAt: -1 }, // Latest imports first
-    ],
-  },
+  { timestamps: true },
 );
 
-// Calculate total price before saving
-importSchema.pre("save", function (next) {
-  this.totalPrice = this.quantity * this.productPrice;
-  next();
+importSchema.index({ importerId: 1, createdAt: -1 });
+importSchema.index({ exporterId: 1, createdAt: -1 });
+importSchema.index({ productId: 1, createdAt: -1 });
+importSchema.index({ createdAt: -1 });
+
+export const lineTotal = (quantity, price) =>
+  Math.round(quantity * price * 100) / 100;
+
+importSchema.pre("save", function setTotal() {
+  this.totalPrice = lineTotal(this.quantity, this.productPrice);
 });
 
-// Populate product details when fetching
-importSchema.pre(/^find/, function (next) {
-  this.populate({
-    path: "productId",
-    select: "name image price originCountry rating",
-  });
-  next();
-});
-
-const Import = mongoose.model("Import", importSchema);
-
-export default Import;
+export default mongoose.model("Import", importSchema);

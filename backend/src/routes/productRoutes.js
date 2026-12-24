@@ -1,64 +1,54 @@
 import express from "express";
 import verifyAuth from "../middlewares/auth.js";
-import { requireRole } from "../middlewares/authorize.js";
+import { requireRole, requireVerifiedEmail } from "../middlewares/authorize.js";
+import { asyncHandler } from "../middlewares/errorHandler.js";
+import { validateIdParam } from "../middlewares/validateImport.js";
 import {
   validateAddProduct,
   validateUpdateProduct,
 } from "../middlewares/validateProduct.js";
-import { asyncHandler } from "../middlewares/errorHandler.js";
 import {
-  getLatestProducts,
-  getAllProducts,
-  searchProducts,
-  getProductById,
   addProduct,
-  updateProduct,
   deleteProduct,
-  getExporterProducts,
   exportExporterProductsToCSV,
+  getAllProducts,
+  getExporterProducts,
+  getLatestProducts,
+  getProductById,
+  getProductFilters,
+  searchProducts,
+  updateProduct,
 } from "../controllers/productController.js";
 
-const router = express.Router();
+const createProductRoutes = (writeLimiter) => {
+  const router = express.Router();
+  const exporter = [verifyAuth, requireRole(["exporter"])];
+  const exporterWrite = [...exporter, requireVerifiedEmail, writeLimiter];
+  const validId = validateIdParam("productId");
 
-// Public routes
-router.get("/latest", asyncHandler(getLatestProducts));
-router.get("/all", asyncHandler(getAllProducts));
-router.get("/search", asyncHandler(searchProducts));
+  router.get("/latest", asyncHandler(getLatestProducts));
+  router.get("/all", asyncHandler(getAllProducts));
+  router.get("/search", asyncHandler(searchProducts));
+  router.get("/filters", asyncHandler(getProductFilters));
 
-// Protected routes
-router.post(
-  "/add",
-  verifyAuth,
-  requireRole(["exporter"]),
-  validateAddProduct,
-  asyncHandler(addProduct),
-);
-router.get(
-  "/exports/my-exports",
-  verifyAuth,
-  requireRole(["exporter"]),
-  asyncHandler(getExporterProducts),
-);
-router.get(
-  "/exports/my-exports/csv",
-  verifyAuth,
-  requireRole(["exporter"]),
-  asyncHandler(exportExporterProductsToCSV),
-);
-router.put(
-  "/:productId",
-  verifyAuth,
-  requireRole(["exporter"]),
-  validateUpdateProduct,
-  asyncHandler(updateProduct),
-);
-router.delete(
-  "/:productId",
-  verifyAuth,
-  requireRole(["exporter"]),
-  asyncHandler(deleteProduct),
-);
+  router.get("/exports/my-exports", exporter, asyncHandler(getExporterProducts));
+  router.get(
+    "/exports/my-exports/csv",
+    exporter,
+    asyncHandler(exportExporterProductsToCSV),
+  );
+  router.post("/add", exporterWrite, validateAddProduct, asyncHandler(addProduct));
+  router.put(
+    "/:productId",
+    validId,
+    exporterWrite,
+    validateUpdateProduct,
+    asyncHandler(updateProduct),
+  );
+  router.delete("/:productId", validId, exporterWrite, asyncHandler(deleteProduct));
 
-router.get("/:productId", asyncHandler(getProductById));
+  router.get("/:productId", validId, asyncHandler(getProductById));
+  return router;
+};
 
-export default router;
+export default createProductRoutes;

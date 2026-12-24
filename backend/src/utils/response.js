@@ -1,42 +1,26 @@
-// API Response Formatter - standardized schema
-// { success: boolean, message: string, data: object|null, pagination: object|null, timestamp }
-const sendResponse = (
+// Every response has the same shape:
+// { success, message, data, pagination?, errors?, timestamp }
+export const sendResponse = (
   res,
   statusCode,
   success,
   message,
   data = null,
-  pagination = null,
-) => {
-  const response = {
-    success: !!success,
+  extra = {},
+) =>
+  res.status(statusCode).json({
+    success,
     message: message || "",
-    ...(data !== null ? { data } : { data: null }),
-    ...(pagination ? { pagination } : {}),
+    data,
+    ...extra,
     timestamp: new Date().toISOString(),
-  };
-  res.status(statusCode).json(response);
-};
+  });
 
-// Success Response
-const sendSuccess = (res, message, payload = null, statusCode = 200) => {
-  // payload may be either data or { data, pagination }
-  let data = null;
-  let pagination = null;
+export const sendSuccess = (res, message, data = null, statusCode = 200) =>
+  sendResponse(res, statusCode, true, message, data);
 
-  if (payload && typeof payload === "object" && "data" in payload) {
-    data = payload.data;
-    pagination = payload.pagination || null;
-  } else if (payload !== null) {
-    data = payload;
-  }
+export const sendPage = (res, message, { data, pagination }) =>
+  sendResponse(res, 200, true, message, data, { pagination });
 
-  sendResponse(res, statusCode, true, message, data, pagination);
-};
-
-// Error Response
-const sendError = (res, message, statusCode = 400, data = null) => {
-  sendResponse(res, statusCode, false, message, data, null);
-};
-
-export { sendResponse, sendSuccess, sendError };
+export const sendError = (res, message, statusCode = 400, errors) =>
+  sendResponse(res, statusCode, false, message, null, errors ? { errors } : {});

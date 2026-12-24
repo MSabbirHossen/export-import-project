@@ -1,46 +1,42 @@
 import mongoose from "mongoose";
 
-let cachedConnection = null;
 let connectionPromise = null;
 
 const connectDB = async () => {
-  try {
-    const mongoURI = process.env.MONGODB_URI;
+  const mongoURI = process.env.MONGODB_URI;
 
-    if (!mongoURI) {
-      throw new Error("MONGODB_URI environment variable is not defined");
-    }
+  if (!mongoURI) {
+    throw new Error("MONGODB_URI environment variable is not defined");
+  }
 
-    if (cachedConnection && mongoose.connection.readyState === 1) {
-      return cachedConnection;
-    }
+  if (mongoose.connection.readyState === 1) return mongoose;
 
-    if (!connectionPromise) {
-      connectionPromise = mongoose.connect(mongoURI, {
+  // Shared between concurrent serverless requests so only one connection opens.
+  if (!connectionPromise) {
+    connectionPromise = mongoose
+      .connect(mongoURI, {
         maxPoolSize: 10,
         minPoolSize: 0,
         serverSelectionTimeoutMS: 10000,
+      })
+      .finally(() => {
+        connectionPromise = null;
       });
-    }
+  }
 
-    const conn = await connectionPromise;
-    cachedConnection = conn;
+  return connectionPromise;
+};
 
-    console.log(`MongoDB Connected: ${conn.connection.host}`);
-    return conn;
-  } catch (error) {
-    connectionPromise = null;
-    console.error(`MongoDB Connection Error: ${error.message}`);
-    throw error;
+export const isDatabaseReady = async () => {
+  if (mongoose.connection.readyState !== 1) return false;
+  try {
+    await mongoose.connection.db.admin().ping();
+    return true;
+  } catch {
+    return false;
   }
 };
 
-export const disconnectDB = async () => {
-  if (mongoose.connection.readyState !== 0) {
-    await mongoose.disconnect();
-    cachedConnection = null;
-    connectionPromise = null;
-  }
-};
+export const disconnectDB = () => mongoose.disconnect();
 
 export default connectDB;

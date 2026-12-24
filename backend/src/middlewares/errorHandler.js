@@ -1,56 +1,39 @@
-// Centralized Error Handler
-const errorHandler = (err, req, res, next) => {
-  console.error("❌ Error:", err.message);
+import { sendError } from "../utils/response.js";
 
-  // Mongoose validation error
-  if (err.name === "ValidationError") {
-    return res.status(400).json({
-      status: "error",
-      message: "Validation error",
-      errors: Object.values(err.errors).map((e) => e.message),
-    });
+export const errorHandler = (err, req, res, next) => {
+  if (res.headersSent) return next(err);
+
+  if (err.name === "ValidationError" && err.errors) {
+    return sendError(
+      res,
+      "Validation error",
+      400,
+      Object.values(err.errors).map((e) => e.message),
+    );
   }
+  if (err.name === "CastError") return sendError(res, "Invalid ID format", 400);
+  if (err.code === 11000) return sendError(res, "That record already exists", 409);
 
-  // Mongoose cast error
-  if (err.name === "CastError") {
-    return res.status(400).json({
-      status: "error",
-      message: "Invalid ID format",
-    });
-  }
+  const statusCode = err.statusCode || err.status || 500;
 
-  // JWT errors
-  if (err.name === "JsonWebTokenError") {
-    return res.status(401).json({
-      status: "error",
-      message: "Invalid token",
-    });
-  }
+  // Body-parser and similar errors are safe to describe; server faults are not.
+  if (statusCode < 500) return sendError(res, err.message, statusCode);
 
-  // Default error
-  const statusCode = err.statusCode || 500;
-  const message = err.message || "Internal server error";
-
-  res.status(statusCode).json({
-    status: "error",
-    message,
-    ...(process.env.NODE_ENV === "development" && { stack: err.stack }),
-  });
+  console.error(
+    JSON.stringify({
+      level: "error",
+      requestId: req.id,
+      method: req.method,
+      path: req.path,
+      message: err.message,
+      stack: err.stack,
+    }),
+  );
+  return sendError(res, "Something went wrong on our side. Try again.", 500);
 };
 
-// Not Found Handler
-const notFoundHandler = (req, res) => {
-  res.status(404).json({
-    status: "error",
-    message: "Route not found",
-    path: req.path,
-    method: req.method,
-  });
-};
+export const notFoundHandler = (req, res) =>
+  sendError(res, "Route not found", 404);
 
-// Async Error Wrapper
-const asyncHandler = (fn) => (req, res, next) => {
+export const asyncHandler = (fn) => (req, res, next) =>
   Promise.resolve(fn(req, res, next)).catch(next);
-};
-
-export { errorHandler, notFoundHandler, asyncHandler };

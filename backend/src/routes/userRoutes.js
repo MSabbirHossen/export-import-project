@@ -1,74 +1,66 @@
 import express from "express";
 import verifyAuth from "../middlewares/auth.js";
-import { validateSaveUserProfile } from "../middlewares/validateUser.js";
 import { asyncHandler } from "../middlewares/errorHandler.js";
-import { sendSuccess, sendError } from "../utils/response.js";
+import { validateSaveUserProfile } from "../middlewares/validateUser.js";
 import User from "../models/User.js";
+import { sendError, sendSuccess } from "../utils/response.js";
 
-const router = express.Router();
+const publicProfile = (user, profile) => ({
+  uid: user.uid,
+  email: user.email,
+  emailVerified: user.emailVerified,
+  isAdmin: user.isAdmin,
+  hasProfile: Boolean(profile),
+  displayName: profile?.displayName || user.displayName,
+  photoURL: profile?.photoURL || user.photoURL,
+  role: profile?.role || "importer",
+  phone: profile?.phone || "",
+  address: {
+    country: profile?.address?.country || "",
+    city: profile?.address?.city || "",
+    details: profile?.address?.details || "",
+  },
+});
 
-// Get current authenticated user info
-router.get(
-  "/profile",
-  verifyAuth,
-  asyncHandler(async (req, res) => {
-    sendSuccess(res, "User profile retrieved", req.user);
-  }),
-);
+const createUserRoutes = (writeLimiter) => {
+  const router = express.Router();
+  router.use(verifyAuth);
 
-// Save/create user info to database
-router.post(
-  "/save-profile",
-  verifyAuth,
-  validateSaveUserProfile,
-  asyncHandler(async (req, res) => {
-    const validatedData = req.validatedData;
+  const getProfile = (req, res) =>
+    sendSuccess(res, "Profile retrieved", publicProfile(req.user, req.user.profile));
 
-    try {
-      let user = await User.findOne({ uid: req.user.uid });
+  router.get("/profile", getProfile);
+  router.get("/db-profile", getProfile);
 
-      if (user) {
-        // Update existing user
-        Object.assign(user, validatedData);
-        await user.save();
-        return sendSuccess(res, "User profile updated", user);
+  router.post(
+    "/save-profile",
+    writeLimiter,
+    validateSaveUserProfile,
+    asyncHandler(async (req, res) => {
+      if (!req.user.email) {
+        return sendError(res, "Your account needs an email address", 400);
       }
 
-      // Create new user
-      user = new User({
-        uid: req.user.uid,
-        email: req.user.email,
-        displayName: validatedData.displayName || req.user.displayName,
+      const defaults = {
+        displayName: req.user.displayName,
         photoURL: req.user.photoURL,
-        role: validatedData.role || "importer",
-        phone: validatedData.phone || "",
-        address: validatedData.address || {},
-      });
+        role: "importer",
+      };
+      for (const field of Object.keys(req.validatedData)) delete defaults[field];
 
-      await user.save();
-      sendSuccess(res, "User profile saved", user, 201);
-    } catch (error) {
-      if (error.code === 11000) {
-        return sendError(res, "User already exists", 409);
-      }
-      throw error;
-    }
-  }),
-);
+      const profile = await User.findOneAndUpdate(
+        { uid: req.user.uid },
+        {
+          $set: { ...req.validatedData, email: req.user.email },
+          $setOnInsert: defaults,
+        },
+        { returnDocument: "after", upsert: true, runValidators: true },
+      ).lean();
 
-// Get user profile from database
-router.get(
-  "/db-profile",
-  verifyAuth,
-  asyncHandler(async (req, res) => {
-    const user = await User.findOne({ uid: req.user.uid });
+      sendSuccess(res, "Profile saved", publicProfile(req.user, profile));
+    }),
+  );
+  return router;
+};
 
-    if (!user) {
-      return sendError(res, "User profile not found in database", 404);
-    }
-
-    sendSuccess(res, "User profile retrieved", user);
-  }),
-);
-
-export default router;
+export default createUserRoutes;
