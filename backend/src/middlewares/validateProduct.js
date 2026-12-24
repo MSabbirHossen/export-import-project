@@ -1,268 +1,69 @@
-// Product Validation Middleware
-
+import { sendError } from "../utils/response.js";
 import {
-  validateProductName,
-  validatePrice,
-  validateRating,
-  validateQuantity,
-  validateURL,
+  cleanText,
   validateCountry,
-  trimString,
-  sanitizeObject,
-  validateObjectId,
+  validateCurrency,
+  validatePrice,
+  validateProductName,
+  validateQuantity,
+  validateSpecifications,
+  validateURL,
 } from "../utils/validation.js";
 
-const validateAddProduct = (req, res, next) => {
-  try {
-    const {
-      name,
-      productName,
-      image,
-      images,
-      price,
-      unitPrice,
-      originCountry,
-      country,
-      rating,
-      availableQuantity,
-      quantity,
-      description,
-      category,
-      currency,
-      unit,
-      exporterName,
-      specifications,
-    } = req.body;
+// Older clients send productName/unitPrice/images/country/quantity.
+const readBody = (body) => ({
+  name: body.name ?? body.productName,
+  image: body.image ?? body.images?.[0],
+  price: body.price ?? body.unitPrice,
+  originCountry: body.originCountry ?? body.country,
+  availableQuantity: body.availableQuantity ?? body.quantity,
+  currency: body.currency,
+  unit: body.unit,
+  category: body.category,
+  description: body.description,
+  exporterName: body.exporterName,
+  specifications: body.specifications,
+});
 
-    const errors = [];
-    const rawName = name ?? productName;
-    const rawImage = image ?? images?.[0];
-    const rawPrice = price ?? unitPrice;
-    const rawOrigin = originCountry ?? country;
-    const rawRating = rating ?? 5;
-    const rawQuantity = availableQuantity ?? quantity;
-
-    // Validate name
-    const validatedName = validateProductName(rawName);
-    if (!validatedName) {
-      errors.push("Product name is required and must be 2-100 characters");
-    }
-
-    // Validate image URL
-    const validatedImage = validateURL(rawImage);
-    if (!validatedImage) {
-      errors.push("Product image must be a valid URL (http:// or https://)");
-    }
-
-    // Validate price
-    const validatedPrice = validatePrice(rawPrice);
-    if (validatedPrice === null) {
-      errors.push("Product price must be a valid number >= 0");
-    }
-
-    // Validate originCountry
-    const validatedOrigin = validateCountry(rawOrigin);
-    if (!validatedOrigin) {
-      errors.push("Origin country is required and must be 1-100 characters");
-    }
-
-    // Validate rating
-    const validatedRating = validateRating(rawRating);
-    if (validatedRating === null) {
-      errors.push("Product rating must be between 0 and 5");
-    }
-
-    // Validate availableQuantity
-    const validatedQty = validateQuantity(rawQuantity);
-    if (validatedQty === null) {
-      errors.push("Available quantity must be a positive integer");
-    }
-
-    if (errors.length > 0) {
-      return res.status(400).json({
-        status: "error",
-        message: "Product validation failed",
-        errors,
-        timestamp: new Date().toISOString(),
-      });
-    }
-
-    // Attach validated data to request
-    req.validatedData = {
-      name: validatedName,
-      productName: validatedName,
-      image: validatedImage,
-      images: [validatedImage],
-      price: validatedPrice,
-      unitPrice: validatedPrice,
-      originCountry: validatedOrigin,
-      country: validatedOrigin,
-      rating: validatedRating,
-      availableQuantity: validatedQty,
-      quantity: validatedQty,
-      currency: trimString(currency || "USD"),
-      unit: trimString(unit || "unit"),
-      exporterName: trimString(exporterName || ""),
-      specifications: specifications || {},
-      description: trimString(description || ""),
-      category: trimString(category || "General"),
-    };
-
-    next();
-  } catch (error) {
-    res.status(400).json({
-      status: "error",
-      message: "Product validation error",
-      error: error.message,
-      timestamp: new Date().toISOString(),
-    });
-  }
+const RULES = {
+  name: [validateProductName, "Name must be 2 to 100 characters, without < or >"],
+  image: [validateURL, "Image must be a link starting with http:// or https://"],
+  price: [validatePrice, "Price must be a number of 0 or more"],
+  originCountry: [validateCountry, "Origin country must be 1 to 100 characters"],
+  availableQuantity: [validateQuantity, "Stock must be a whole number of 0 or more"],
+  currency: [validateCurrency, "Currency must be a 3-letter code such as USD"],
+  specifications: [
+    validateSpecifications,
+    "Specifications must be a flat list of up to 30 short values",
+  ],
+  unit: [(v) => cleanText(v, 20) || null, "Unit must be 1 to 20 characters"],
+  category: [(v) => cleanText(v, 50) || null, "Category must be 1 to 50 characters"],
+  description: [(v) => cleanText(v, 1000), "Description is not valid"],
+  exporterName: [(v) => cleanText(v, 100), "Exporter name is not valid"],
 };
 
-const validateUpdateProduct = (req, res, next) => {
-  try {
-    const { productId } = req.params;
-    const {
-      name,
-      productName,
-      image,
-      images,
-      price,
-      unitPrice,
-      originCountry,
-      country,
-      rating,
-      availableQuantity,
-      quantity,
-      description,
-      category,
-      currency,
-      unit,
-      exporterName,
-      specifications,
-    } = req.body;
+const REQUIRED = ["name", "image", "price", "originCountry", "availableQuantity"];
 
-    // Validate productId
-    if (!validateObjectId(productId)) {
-      return res.status(400).json({
-        status: "error",
-        message: "Invalid product ID format",
-        timestamp: new Date().toISOString(),
-      });
+const validate = (required) => (req, res, next) => {
+  const input = readBody(req.body ?? {});
+  const data = {};
+  const errors = [];
+
+  for (const [field, [parse, message]] of Object.entries(RULES)) {
+    if (input[field] === undefined) {
+      if (required.includes(field)) errors.push(message);
+      continue;
     }
-
-    const validatedData = {};
-    const errors = [];
-
-    // Validate only provided fields
-    const rawName = name ?? productName;
-    if (rawName !== undefined) {
-      const validatedName = validateProductName(rawName);
-      if (!validatedName) {
-        errors.push("Product name must be 2-100 characters");
-      } else {
-        validatedData.name = validatedName;
-        validatedData.productName = validatedName;
-      }
-    }
-
-    const rawImage = image ?? images?.[0];
-    if (rawImage !== undefined) {
-      const validatedImage = validateURL(rawImage);
-      if (!validatedImage) {
-        errors.push("Product image must be a valid URL");
-      } else {
-        validatedData.image = validatedImage;
-        validatedData.images = [validatedImage];
-      }
-    }
-
-    const rawPrice = price ?? unitPrice;
-    if (rawPrice !== undefined) {
-      const validatedPrice = validatePrice(rawPrice);
-      if (validatedPrice === null) {
-        errors.push("Product price must be a valid number >= 0");
-      } else {
-        validatedData.price = validatedPrice;
-        validatedData.unitPrice = validatedPrice;
-      }
-    }
-
-    const rawOrigin = originCountry ?? country;
-    if (rawOrigin !== undefined) {
-      const validatedOrigin = validateCountry(rawOrigin);
-      if (!validatedOrigin) {
-        errors.push("Origin country must be 1-100 characters");
-      } else {
-        validatedData.originCountry = validatedOrigin;
-        validatedData.country = validatedOrigin;
-      }
-    }
-
-    if (rating !== undefined) {
-      const validatedRating = validateRating(rating);
-      if (validatedRating === null) {
-        errors.push("Product rating must be between 0 and 5");
-      } else {
-        validatedData.rating = validatedRating;
-      }
-    }
-
-    const rawQuantity = availableQuantity ?? quantity;
-    if (rawQuantity !== undefined) {
-      const validatedQty = validateQuantity(rawQuantity);
-      if (validatedQty === null) {
-        errors.push("Available quantity must be a positive integer");
-      } else {
-        validatedData.availableQuantity = validatedQty;
-        validatedData.quantity = validatedQty;
-      }
-    }
-
-    if (description !== undefined) {
-      validatedData.description = trimString(description);
-    }
-
-    if (category !== undefined) {
-      validatedData.category = trimString(category);
-    }
-
-    if (currency !== undefined) {
-      validatedData.currency = trimString(currency || "USD");
-    }
-
-    if (unit !== undefined) {
-      validatedData.unit = trimString(unit || "unit");
-    }
-
-    if (exporterName !== undefined) {
-      validatedData.exporterName = trimString(exporterName);
-    }
-
-    if (specifications !== undefined) {
-      validatedData.specifications = specifications || {};
-    }
-
-    if (errors.length > 0) {
-      return res.status(400).json({
-        status: "error",
-        message: "Product validation failed",
-        errors,
-        timestamp: new Date().toISOString(),
-      });
-    }
-
-    req.validatedData = validatedData;
-    req.validatedParams = { productId };
-    next();
-  } catch (error) {
-    res.status(400).json({
-      status: "error",
-      message: "Product validation error",
-      error: error.message,
-      timestamp: new Date().toISOString(),
-    });
+    const value = parse(input[field]);
+    if (value === null) errors.push(message);
+    else data[field] = value;
   }
+
+  if (errors.length) return sendError(res, errors[0], 400, errors);
+
+  req.validatedData = data;
+  next();
 };
 
-export { validateAddProduct, validateUpdateProduct };
+export const validateAddProduct = validate(REQUIRED);
+export const validateUpdateProduct = validate([]);

@@ -1,104 +1,33 @@
-// Import Validation Middleware
+import { sendError } from "../utils/response.js";
+import { validateObjectId, validateOrderQuantity } from "../utils/validation.js";
 
-import {
-  validateObjectId,
-  validateInteger,
-  validateQuantity,
-} from "../utils/validation.js";
+export const validateIdParam = (name) => (req, res, next) =>
+  validateObjectId(req.params[name])
+    ? next()
+    : sendError(res, "Invalid ID format", 400);
 
-const validateImportProduct = (req, res, next) => {
-  try {
-    const { productId, quantity } = req.body;
+export const validateImportProduct = (req, res, next) => {
+  const { productId, quantity } = req.body ?? {};
+  const errors = [];
 
-    const errors = [];
+  if (!validateObjectId(productId)) errors.push("Product ID is not valid");
 
-    // Validate productId
-    if (!productId) {
-      errors.push("Product ID is required");
-    } else if (!validateObjectId(productId)) {
-      errors.push("Product ID must be a valid MongoDB ObjectId");
-    }
-
-    // Validate quantity
-    if (quantity === undefined || quantity === null) {
-      errors.push("Quantity is required");
-    } else {
-      const validatedQty = validateQuantity(quantity);
-      if (validatedQty === null) {
-        errors.push("Quantity must be a positive integer");
-      }
-    }
-
-    if (errors.length > 0) {
-      return res.status(400).json({
-        status: "error",
-        message: "Import validation failed",
-        errors,
-        timestamp: new Date().toISOString(),
-      });
-    }
-
-    req.validatedData = {
-      productId,
-      quantity: validateQuantity(quantity),
-    };
-
-    next();
-  } catch (error) {
-    res.status(400).json({
-      status: "error",
-      message: "Import validation error",
-      error: error.message,
-      timestamp: new Date().toISOString(),
-    });
+  const validQuantity = validateOrderQuantity(quantity);
+  if (validQuantity === null) {
+    errors.push("Quantity must be a whole number of at least 1");
   }
+
+  if (errors.length) return sendError(res, errors[0], 400, errors);
+
+  req.validatedData = { productId, quantity: validQuantity };
+  next();
 };
 
-const validateUpdateImportQuantity = (req, res, next) => {
-  try {
-    const { importId } = req.params;
-    const { quantity } = req.body;
-
-    const errors = [];
-
-    // Validate importId
-    if (!validateObjectId(importId)) {
-      errors.push("Import ID must be a valid MongoDB ObjectId");
-    }
-
-    // Validate quantity
-    if (quantity === undefined || quantity === null) {
-      errors.push("Quantity is required");
-    } else {
-      const validatedQty = validateQuantity(quantity);
-      if (validatedQty === null) {
-        errors.push("Quantity must be a positive integer");
-      }
-    }
-
-    if (errors.length > 0) {
-      return res.status(400).json({
-        status: "error",
-        message: "Update import validation failed",
-        errors,
-        timestamp: new Date().toISOString(),
-      });
-    }
-
-    req.validatedData = {
-      quantity: validateQuantity(quantity),
-    };
-    req.validatedParams = { importId };
-
-    next();
-  } catch (error) {
-    res.status(400).json({
-      status: "error",
-      message: "Import validation error",
-      error: error.message,
-      timestamp: new Date().toISOString(),
-    });
+export const validateUpdateImportQuantity = (req, res, next) => {
+  const quantity = validateOrderQuantity(req.body?.quantity);
+  if (quantity === null) {
+    return sendError(res, "Quantity must be a whole number of at least 1", 400);
   }
+  req.validatedData = { quantity };
+  next();
 };
-
-export { validateImportProduct, validateUpdateImportQuantity };

@@ -1,43 +1,27 @@
 import "dotenv/config";
-import app from "./app.js";
-import connectDB from "./config/database.js";
+import { createApp } from "./app.js";
+import connectDB, { disconnectDB } from "./config/database.js";
 
 const PORT = process.env.PORT || 5000;
-const NODE_ENV = process.env.NODE_ENV || "development";
 
-const startServer = async () => {
-  try {
-    // Connect to MongoDB
-    await connectDB();
+try {
+  await connectDB();
+  const server = createApp().listen(PORT, () =>
+    console.log(`API listening on http://localhost:${PORT}/api`),
+  );
 
-    // Start Express Server
-    const server = app.listen(PORT, () => {
-      console.log(`
-╔════════════════════════════════════════════╗
-║   Import Export Hub Backend Server         ║
-╠════════════════════════════════════════════╣
-║ Environment: ${NODE_ENV.padEnd(28)}║
-║ Port: ${PORT.toString().padEnd(37)}║
-║ Status: Running ✅                         ║
-╚════════════════════════════════════════════╝
-
-📍 API Root: http://localhost:${PORT}/api
-📍 Health Check: http://localhost:${PORT}/api/health
-      `);
+  const shutdown = (signal) => {
+    console.log(`${signal} received, shutting down`);
+    server.close(async () => {
+      await disconnectDB();
+      process.exit(0);
     });
-
-    // Graceful Shutdown
-    process.on("SIGTERM", () => {
-      console.log("SIGTERM signal received: closing HTTP server");
-      server.close(() => {
-        console.log("HTTP server closed");
-        process.exit(0);
-      });
-    });
-  } catch (error) {
-    console.error("❌ Failed to start server:", error.message);
-    process.exit(1);
-  }
-};
-
-startServer();
+    // Do not hang forever on a stuck connection.
+    setTimeout(() => process.exit(1), 10000).unref();
+  };
+  process.on("SIGTERM", shutdown);
+  process.on("SIGINT", shutdown);
+} catch (error) {
+  console.error("Failed to start server:", error.message);
+  process.exit(1);
+}

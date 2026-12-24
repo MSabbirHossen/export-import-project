@@ -3,7 +3,7 @@
  * Calculate statistics, trends, and aggregations for business intelligence
  */
 
-import Product from "../models/Product.js";
+import Product, { serializeProduct } from "../models/Product.js";
 import Import from "../models/Import.js";
 import User from "../models/User.js";
 
@@ -55,8 +55,6 @@ export const getProductStats = async () => {
           averagePrice: { $avg: "$price" },
           minPrice: { $min: "$price" },
           maxPrice: { $max: "$price" },
-          averageRating: { $avg: "$rating" },
-          highestRatedProduct: { $max: "$rating" },
           totalExporters: { $addToSet: "$exporterId" },
         },
       },
@@ -68,8 +66,6 @@ export const getProductStats = async () => {
           averagePrice: { $round: ["$averagePrice", 2] },
           minPrice: 1,
           maxPrice: 1,
-          averageRating: { $round: ["$averageRating", 2] },
-          highestRatedProduct: 1,
           uniqueExporters: { $size: "$totalExporters" },
         },
       },
@@ -82,8 +78,6 @@ export const getProductStats = async () => {
         averagePrice: 0,
         minPrice: 0,
         maxPrice: 0,
-        averageRating: 0,
-        highestRatedProduct: 0,
         uniqueExporters: 0,
       }
     );
@@ -107,9 +101,11 @@ export const getImportStats = async () => {
           totalValue: { $sum: "$totalPrice" },
           averageImportValue: { $avg: "$totalPrice" },
           uniqueImporters: { $addToSet: "$importerId" },
-          statusCounts: {
-            $push: "$status",
-          },
+          pending: { $sum: { $cond: [{ $eq: ["$status", "pending"] }, 1, 0] } },
+          confirmed: { $sum: { $cond: [{ $eq: ["$status", "confirmed"] }, 1, 0] } },
+          shipped: { $sum: { $cond: [{ $eq: ["$status", "shipped"] }, 1, 0] } },
+          delivered: { $sum: { $cond: [{ $eq: ["$status", "delivered"] }, 1, 0] } },
+          cancelled: { $sum: { $cond: [{ $eq: ["$status", "cancelled"] }, 1, 0] } },
         },
       },
       {
@@ -120,24 +116,21 @@ export const getImportStats = async () => {
           totalValue: { $round: ["$totalValue", 2] },
           averageImportValue: { $round: ["$averageImportValue", 2] },
           uniqueImporters: { $size: "$uniqueImporters" },
-          statusCounts: 1,
+          pending: 1,
+          confirmed: 1,
+          shipped: 1,
+          delivered: 1,
+          cancelled: 1,
         },
       },
     ]);
 
     if (stats[0]) {
-      const statusCounts = {
-        pending: stats[0].statusCounts.filter((s) => s === "pending").length,
-        confirmed: stats[0].statusCounts.filter((s) => s === "confirmed")
-          .length,
-        shipped: stats[0].statusCounts.filter((s) => s === "shipped").length,
-        delivered: stats[0].statusCounts.filter((s) => s === "delivered")
-          .length,
-      };
-
+      const { pending, confirmed, shipped, delivered, cancelled, ...totals } =
+        stats[0];
       return {
-        ...stats[0],
-        statusCounts,
+        ...totals,
+        statusCounts: { pending, confirmed, shipped, delivered, cancelled },
       };
     }
 
@@ -147,7 +140,7 @@ export const getImportStats = async () => {
       totalValue: 0,
       averageImportValue: 0,
       uniqueImporters: 0,
-      statusCounts: { pending: 0, confirmed: 0, shipped: 0, delivered: 0 },
+      statusCounts: { pending: 0, confirmed: 0, shipped: 0, delivered: 0, cancelled: 0 },
     };
   } catch (error) {
     throw new Error(`Failed to get import statistics: ${error.message}`);
@@ -190,7 +183,6 @@ export const getTopProductsByImports = async (limit = 10) => {
           totalQuantity: 1,
           totalValue: { $round: ["$totalValue", 2] },
           productPrice: 1,
-          rating: { $arrayElemAt: ["$productDetails.rating", 0] },
           category: { $arrayElemAt: ["$productDetails.category", 0] },
         },
       },
@@ -216,7 +208,6 @@ export const getTopExporters = async (limit = 10) => {
           productCount: { $sum: 1 },
           totalQuantity: { $sum: "$availableQuantity" },
           averagePrice: { $avg: "$price" },
-          averageRating: { $avg: "$rating" },
         },
       },
       { $sort: { productCount: -1 } },
@@ -235,9 +226,7 @@ export const getTopExporters = async (limit = 10) => {
           productCount: 1,
           totalQuantity: 1,
           averagePrice: { $round: ["$averagePrice", 2] },
-          averageRating: { $round: ["$averageRating", 2] },
           exporterName: { $arrayElemAt: ["$exporterInfo.displayName", 0] },
-          exporterEmail: { $arrayElemAt: ["$exporterInfo.email", 0] },
         },
       },
     ]);
@@ -257,21 +246,7 @@ export const getTopExporters = async (limit = 10) => {
  */
 export const getImportTrends = async (fromDate, toDate, interval = "day") => {
   try {
-    let groupBy;
-    let formatString;
-
-    switch (interval) {
-      case "week":
-        groupBy = { $week: "$createdAt" };
-        formatString = "Week %U";
-        break;
-      case "month":
-        groupBy = { $month: "$createdAt" };
-        formatString = "Month %m";
-        break;
-      default: // day
-        groupBy = { $dateToString: { format: "%Y-%m-%d", date: "$createdAt" } };
-    }
+    const format = { day: "%Y-%m-%d", week: "%G-W%V", month: "%Y-%m" }[interval];
 
     const trends = await Import.aggregate([
       {
@@ -284,10 +259,7 @@ export const getImportTrends = async (fromDate, toDate, interval = "day") => {
       },
       {
         $group: {
-          _id:
-            interval === "day"
-              ? groupBy
-              : { $dateToString: { format: "%Y-%m-%d", date: "$createdAt" } },
+          _id: { $dateToString: { format, date: "$createdAt" } },
           totalImports: { $sum: 1 },
           totalQuantity: { $sum: "$quantity" },
           totalValue: { $sum: "$totalPrice" },
@@ -369,7 +341,7 @@ export const getUserStats = async (userId) => {
         Product.countDocuments({ exporterId: userId }),
         Import.countDocuments({ importerId: userId }),
         Import.aggregate([
-          { $match: { importerId: userId } },
+          { $match: { importerId: userId, status: { $ne: "cancelled" } } },
           { $group: { _id: null, total: { $sum: "$totalPrice" } } },
         ]),
       ]);
@@ -470,6 +442,7 @@ export const getImportStatusDistribution = async () => {
       confirmed: 0,
       shipped: 0,
       delivered: 0,
+      cancelled: 0,
     };
 
     distribution.forEach((item) => {
@@ -484,103 +457,56 @@ export const getImportStatusDistribution = async () => {
   }
 };
 
-/**
- * Export products to CSV format
- * @param {Array} products - Products array
- * @returns {string} CSV data
- */
-export const productsToCSV = (products) => {
-  const headers = [
-    "ID",
-    "Name",
-    "Price",
-    "Currency",
-    "Category",
-    "Origin Country",
-    "Rating",
-    "Available Quantity",
-    "Unit",
-    "Description",
-    "Created At",
-  ];
-  if (!products || products.length === 0) {
-    return headers.join(",");
-  }
-
-  const escapeCsv = (cell) => {
-    const value = cell === undefined || cell === null ? "" : String(cell);
-    return `"${value.replace(/"/g, '""')}"`;
-  };
-
-  const rows = products.map((product) => [
-    product._id,
-    product.name || product.productName || "",
-    product.price ?? product.unitPrice ?? "",
-    product.currency || "USD",
-    product.category || "",
-    product.originCountry || product.country || "",
-    product.rating ?? 5,
-    product.availableQuantity ?? product.quantity ?? 0,
-    product.unit || "unit",
-    product.description || "",
-    new Date(product.createdAt).toISOString(),
-  ]);
-
-  const csvContent = [headers, ...rows]
-    .map((row) => row.map(escapeCsv).join(","))
-    .join("\n");
-
-  return csvContent;
+// Spreadsheets run cells that start with these characters as formulas, so text
+// typed by users is prefixed with an apostrophe.
+const csvCell = (cell) => {
+  if (typeof cell === "number") return String(cell);
+  let value = cell === undefined || cell === null ? "" : String(cell);
+  if (/^[=+\-@\t\r]/.test(value)) value = `'${value}`;
+  return `"${value.replace(/"/g, '""')}"`;
 };
 
-/**
- * Export imports to CSV format
- * @param {Array} imports - Imports array
- * @returns {string} CSV data
- */
-export const importsToCSV = (imports) => {
-  const headers = [
-    "ID",
-    "Product ID",
-    "Product Name",
-    "Quantity",
-    "Unit Price",
-    "Total Price",
-    "Status",
-    "Importer Email",
-    "Product Category",
-    "Product Origin Country",
-    "Created At",
-  ];
-  if (!imports || imports.length === 0) {
-    return headers.join(",");
-  }
+const isoDate = (date) => (date ? new Date(date).toISOString() : "");
 
-  const escapeCsv = (cell) => {
-    const value = cell === undefined || cell === null ? "" : String(cell);
-    return `"${value.replace(/"/g, '""')}"`;
-  };
+const toCSV = (columns, items) =>
+  [
+    columns.map(([header]) => csvCell(header)).join(","),
+    ...items.map((item) => columns.map(([, get]) => csvCell(get(item))).join(",")),
+  ].join("\n");
 
-  const rows = imports.map((imp) => [
-    imp._id,
-    imp.productId?._id || imp.productId || "",
-    imp.productName || imp.productId?.name || "",
-    imp.quantity,
-    imp.productPrice,
-    imp.totalPrice,
-    imp.status,
-    imp.importerEmail,
-    imp.productId?.category || "",
-    imp.productId?.originCountry || "",
-    new Date(imp.createdAt).toISOString(),
-  ]);
+export const productsToCSV = (products = []) =>
+  toCSV(
+    [
+      ["ID", (p) => p._id],
+      ["Name", (p) => p.name],
+      ["Price", (p) => p.price],
+      ["Currency", (p) => p.currency],
+      ["Category", (p) => p.category],
+      ["Origin country", (p) => p.originCountry],
+      ["In stock", (p) => p.availableQuantity],
+      ["Unit", (p) => p.unit],
+      ["Description", (p) => p.description],
+      ["Created at", (p) => isoDate(p.createdAt)],
+    ],
+    products.map(serializeProduct),
+  );
 
-  const csvContent = [headers, ...rows]
-    .map((row) => row.map(escapeCsv).join(","))
-    .join("\n");
-
-  return csvContent;
-};
+export const importsToCSV = (imports = []) =>
+  toCSV(
+    [
+      ["ID", (i) => i._id],
+      ["Product ID", (i) => i.productId],
+      ["Product", (i) => i.productName],
+      ["Quantity", (i) => i.quantity],
+      ["Unit price", (i) => i.productPrice],
+      ["Total price", (i) => i.totalPrice],
+      ["Currency", (i) => i.currency || "USD"],
+      ["Status", (i) => i.status],
+      ["Importer email", (i) => i.importerEmail],
+      ["Created at", (i) => isoDate(i.createdAt)],
+    ],
+    imports,
+  );
 
 /**
  * Generate PDF-ready data for reports

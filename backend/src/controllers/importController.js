@@ -1,403 +1,272 @@
-import Import from "../models/Import.js";
-import Product from "../models/Product.js";
-import { sendSuccess, sendError } from "../utils/response.js";
+import Import, { lineTotal } from "../models/Import.js";
+import Product, { serializeProduct } from "../models/Product.js";
+import { sendError, sendPage, sendSuccess } from "../utils/response.js";
 import {
   buildImportFilter,
   buildSort,
-  getPaginationParams,
   formatPaginatedResponse,
-  sanitizeQueryParams,
+  getPaginationParams,
   isValidSort,
+  sanitizeQueryParams,
 } from "../utils/filterAndPaginate.js";
+import { notifyExporter, notifyNewImport, notifyStatus } from "../utils/notify.js";
 
-// Import a product (add to user's imports)
-export const importProduct = async (req, res, next) => {
-  try {
-    const { productId, quantity } = req.validatedData;
-    // Atomically decrement product available quantity if enough stock exists
-    const updatedProduct = await Product.findOneAndUpdate(
-      { _id: productId, availableQuantity: { $gte: quantity } },
-      { $inc: { availableQuantity: -quantity } },
-      { new: true },
-    );
+// Stock rule used throughout this file: every step is a single conditional
+// update. Stock is taken before an import grows and returned only after the
+// import has actually shrunk, so a failed or repeated request can never create
+// stock out of nothing.
+const takeStock = (productId, amount) =>
+  Product.findOneAndUpdate(
+    { _id: productId, availableQuantity: { $gte: amount } },
+    { $inc: { availableQuantity: -amount } },
+    { returnDocument: "after" },
+  ).lean();
 
-    if (!updatedProduct) {
-      // Not enough stock or product not found
-      const existing = await Product.findById(productId).lean();
-      if (!existing) return sendError(res, "Product not found", 404);
+const returnStock = (productId, amount) =>
+  Product.updateOne({ _id: productId }, { $inc: { availableQuantity: amount } });
 
-      return sendError(
-        res,
-        `Only ${existing.availableQuantity} units available. Requested: ${quantity}`,
-        400,
-      );
-    }
-
-    // Create import record (if this fails, roll back the product decrement)
-    let newImport = null;
-    try {
-      newImport = new Import({
-        productId,
-        importerId: req.user.uid,
-        importerEmail: req.user.email,
-        quantity,
-        productName: updatedProduct.name,
-        productPrice: updatedProduct.price,
-      });
-
-      await newImport.save();
-    } catch (err) {
-      // Rollback product quantity
-      await Product.findByIdAndUpdate(productId, {
-        $inc: { availableQuantity: quantity },
-      });
-      throw err;
-    }
-
-    sendSuccess(res, "Product imported successfully", newImport, 201);
-  } catch (error) {
-    next(error);
-  }
+const sendStockError = async (res, productId) => {
+  const product = serializeProduct(await Product.findById(productId).lean());
+  if (!product) return sendError(res, "This product is no longer listed", 404);
+  return sendError(
+    res,
+    product.availableQuantity === 0
+      ? "This product is out of stock"
+      : `Only ${product.availableQuantity} left in stock`,
+    409,
+  );
 };
 
-// Get user's imports with filtering and pagination
-export const getUserImports = async (req, res, next) => {
+const listImports = async (req, res, scope) => {
+  const params = sanitizeQueryParams(req.query);
+  const sortBy = params.sortBy || "createdAt:desc";
+
+  if (!isValidSort(sortBy)) {
+    return sendError(res, "Sort must look like createdAt:desc", 400);
+  }
+
+  const { page, limit, skip } = getPaginationParams(params.page, params.limit);
+  const filter = { $and: [scope, buildImportFilter(params)] };
+
+  const [imports, total] = await Promise.all([
+    Import.find(filter)
+      .populate("productId")
+      .sort(buildSort(sortBy))
+      .skip(skip)
+      .limit(limit)
+      .lean(),
+    Import.countDocuments(filter),
+  ]);
+
+  const data = imports.map(({ productId, ...record }) => ({
+    ...record,
+    product: serializeProduct(productId),
+  }));
+  sendPage(
+    res,
+    "Imports retrieved",
+    formatPaginatedResponse(data, total, page, limit),
+  );
+};
+
+// Imports made before exporterId was stored are matched through the product.
+const receivedScope = async (uid) => ({
+  $or: [
+    { exporterId: uid },
+    {
+      exporterId: { $exists: false },
+      productId: { $in: await Product.distinct("_id", { exporterId: uid }) },
+    },
+  ],
+});
+
+export const importProduct = async (req, res) => {
+  const { productId, quantity } = req.validatedData;
+
+  const listing = await Product.findById(productId, "exporterId").lean();
+  if (!listing) return sendError(res, "Product not found", 404);
+  if (listing.exporterId === req.user.uid) {
+    return sendError(res, "You can't import your own product", 400);
+  }
+
+  const taken = await takeStock(productId, quantity);
+  if (!taken) return sendStockError(res, productId);
+  const product = serializeProduct(taken);
+
+  let record;
   try {
-    // Sanitize query parameters
-    const queryParams = sanitizeQueryParams(req.query);
-    const {
-      page = 1,
-      limit = 10,
-      sortBy = "createdAt:desc",
-      ...filterParams
-    } = queryParams;
+    record = await Import.create({
+      productId,
+      exporterId: product.exporterId,
+      importerId: req.user.uid,
+      importerEmail: req.user.email,
+      importerName: req.user.profile?.displayName || req.user.displayName,
+      quantity,
+      productName: product.name,
+      productPrice: product.price,
+      currency: product.currency,
+      unit: product.unit,
+    });
+  } catch (error) {
+    await returnStock(productId, quantity);
+    throw error;
+  }
 
-    // Validate sort parameter
-    if (!isValidSort(sortBy)) {
-      return sendError(
-        res,
-        "Invalid sort parameter. Use format: field:asc or field:desc",
-        400,
-      );
-    }
+  await notifyNewImport(record);
+  sendSuccess(res, "Import requested", record, 201);
+};
 
-    // Build filter with importer ID
-    filterParams.importerId = req.user.uid;
-    const filter = buildImportFilter(filterParams);
-    const sort = buildSort(sortBy);
-    const {
-      skip,
-      limit: paginationLimit,
-      page: paginationPage,
-    } = getPaginationParams(page, limit);
+export const getUserImports = (req, res) =>
+  listImports(req, res, { importerId: req.user.uid });
 
-    // Execute queries in parallel
-    const [imports, total] = await Promise.all([
-      Import.find(filter)
-        .populate("productId")
-        .sort(sort)
-        .skip(skip)
-        .limit(paginationLimit)
-        .lean(),
-      Import.countDocuments(filter),
-    ]);
+export const getReceivedImports = async (req, res) =>
+  listImports(req, res, await receivedScope(req.user.uid));
 
-    if (!imports || imports.length === 0) {
-      return sendSuccess(
-        res,
-        "No imports found",
-        formatPaginatedResponse([], total, paginationPage, paginationLimit),
-      );
-    }
+export const getAllImports = (req, res) => listImports(req, res, {});
 
-    sendSuccess(
+// Orders for one product, visible only to the exporter who listed it.
+export const getProductImports = async (req, res) => {
+  const { productId } = req.params;
+  const product = await Product.findById(productId, "exporterId").lean();
+
+  if (!product) return sendError(res, "Product not found", 404);
+  if (product.exporterId !== req.user.uid && !req.user.isAdmin) {
+    return sendError(res, "You can only view orders for your own products", 403);
+  }
+  return listImports(req, res, { productId: product._id });
+};
+
+export const getImportById = async (req, res) => {
+  const record = await Import.findById(req.params.importId)
+    .populate("productId")
+    .lean();
+
+  // Same answer for "missing" and "not yours", so IDs cannot be probed.
+  if (!record || record.importerId !== req.user.uid) {
+    return sendError(res, "Import not found", 404);
+  }
+  const { productId, ...rest } = record;
+  sendSuccess(res, "Import retrieved", {
+    ...rest,
+    product: serializeProduct(productId),
+  });
+};
+
+export const updateImportQuantity = async (req, res) => {
+  const { importId } = req.params;
+  const { quantity } = req.validatedData;
+
+  const current = await Import.findOne({
+    _id: importId,
+    importerId: req.user.uid,
+  }).lean();
+
+  if (!current) return sendError(res, "Import not found", 404);
+  if (current.status !== "pending") {
+    return sendError(res, `This import is already ${current.status}`, 409);
+  }
+
+  const difference = quantity - current.quantity;
+  if (difference === 0) return sendSuccess(res, "No changes made", current);
+
+  if (difference > 0 && !(await takeStock(current.productId, difference))) {
+    return sendStockError(res, current.productId);
+  }
+
+  // Matches only if nobody changed the import since it was read.
+  const updated = await Import.findOneAndUpdate(
+    { _id: importId, status: "pending", quantity: current.quantity },
+    { $set: { quantity, totalPrice: lineTotal(quantity, current.productPrice) } },
+    { returnDocument: "after" },
+  ).lean();
+
+  if (!updated) {
+    if (difference > 0) await returnStock(current.productId, difference);
+    return sendError(res, "This import just changed. Reload and try again.", 409);
+  }
+
+  if (difference < 0) await returnStock(current.productId, -difference);
+  sendSuccess(res, "Quantity updated", updated);
+};
+
+// Importer cancels a pending import, or clears a cancelled one from the list.
+export const removeImport = async (req, res) => {
+  const removed = await Import.findOneAndDelete({
+    _id: req.params.importId,
+    importerId: req.user.uid,
+    status: { $in: ["pending", "cancelled"] },
+  }).lean();
+
+  if (!removed) {
+    const existing = await Import.findOne({
+      _id: req.params.importId,
+      importerId: req.user.uid,
+    }).lean();
+    return existing
+      ? sendError(res, `This import is already ${existing.status}`, 409)
+      : sendError(res, "Import not found", 404);
+  }
+
+  // Stock already went back when a cancelled import was cancelled.
+  if (removed.status === "pending") {
+    await returnStock(removed.productId, removed.quantity);
+    await notifyExporter(
+      removed,
+      "Order cancelled",
+      `${removed.importerName || removed.importerEmail} cancelled ${removed.quantity} × ${removed.productName}.`,
+    );
+  }
+  sendSuccess(res, "Import removed");
+};
+
+const EXPORTER_STEPS = {
+  confirmed: ["pending"],
+  shipped: ["confirmed"],
+  delivered: ["shipped"],
+  cancelled: ["pending", "confirmed"],
+};
+
+export const updateImportStatus = async (req, res) => {
+  const { importId } = req.params;
+  const { status } = req.body ?? {};
+
+  if (typeof status !== "string" || !Object.hasOwn(EXPORTER_STEPS, status)) {
+    return sendError(
       res,
-      "User imports retrieved",
-      formatPaginatedResponse(imports, total, paginationPage, paginationLimit),
+      "Status must be confirmed, shipped, delivered or cancelled",
+      400,
     );
-  } catch (error) {
-    next(error);
   }
-};
 
-// Get one import record owned by the current user
-export const getImportById = async (req, res, next) => {
-  try {
-    const { importId } = req.params;
+  const owner = await receivedScope(req.user.uid);
+  const received = status === "delivered" ? [{ importerId: req.user.uid }] : [];
+  const mine = { _id: importId, $or: [...owner.$or, ...received] };
 
-    if (!importId.match(/^[0-9a-fA-F]{24}$/)) {
-      return sendError(res, "Invalid import ID format", 400);
-    }
+  const updated = await Import.findOneAndUpdate(
+    { ...mine, status: { $in: EXPORTER_STEPS[status] } },
+    { $set: { status } },
+    { returnDocument: "after" },
+  ).lean();
 
-    const importRecord = await Import.findById(importId).lean();
-
-    if (!importRecord) {
-      return sendError(res, "Import record not found", 404);
-    }
-
-    if (importRecord.importerId !== req.user.uid) {
-      return sendError(
-        res,
-        "Unauthorized: You can only view your own imports",
-        403,
-      );
-    }
-
-    sendSuccess(res, "Import retrieved", importRecord);
-  } catch (error) {
-    next(error);
+  if (!updated) {
+    const existing = await Import.findOne(mine).lean();
+    return existing
+      ? sendError(res, `An import that is ${existing.status} can't become ${status}`, 409)
+      : sendError(res, "Order not found", 404);
   }
-};
 
-// Get all imports with advanced filtering and pagination
-export const getAllImports = async (req, res, next) => {
-  try {
-    // Sanitize query parameters
-    const queryParams = sanitizeQueryParams(req.query);
-    const {
-      page = 1,
-      limit = 10,
-      sortBy = "createdAt:desc",
-      ...filterParams
-    } = queryParams;
+  if (status === "cancelled") {
+    await returnStock(updated.productId, updated.quantity);
+  }
 
-    // Validate sort parameter
-    if (!isValidSort(sortBy)) {
-      return sendError(
-        res,
-        "Invalid sort parameter. Use format: field:asc or field:desc",
-        400,
-      );
-    }
-
-    // Build filter query
-    const filter = buildImportFilter(filterParams);
-    const sort = buildSort(sortBy);
-    const {
-      skip,
-      limit: paginationLimit,
-      page: paginationPage,
-    } = getPaginationParams(page, limit);
-
-    // Execute queries in parallel
-    const [imports, total] = await Promise.all([
-      Import.find(filter)
-        .populate("productId")
-        .sort(sort)
-        .skip(skip)
-        .limit(paginationLimit)
-        .lean(),
-      Import.countDocuments(filter),
-    ]);
-
-    if (!imports || imports.length === 0) {
-      return sendSuccess(
-        res,
-        "No imports found matching filters",
-        formatPaginatedResponse([], total, paginationPage, paginationLimit),
-      );
-    }
-
-    sendSuccess(
-      res,
-      `Retrieved ${imports.length} imports`,
-      formatPaginatedResponse(imports, total, paginationPage, paginationLimit),
+  if (updated.importerId === req.user.uid) {
+    await notifyExporter(
+      updated,
+      "Import received",
+      `${updated.importerName || updated.importerEmail} received ${updated.quantity} × ${updated.productName}.`,
     );
-  } catch (error) {
-    next(error);
+  } else {
+    await notifyStatus(updated);
   }
-};
-
-// Remove import (delete from user's imports and restore quantity)
-export const removeImport = async (req, res, next) => {
-  try {
-    const { importId } = req.params;
-
-    if (!importId.match(/^[0-9a-fA-F]{24}$/)) {
-      return sendError(res, "Invalid import ID format", 400);
-    }
-
-    const importRecord = await Import.findById(importId);
-
-    if (!importRecord) {
-      return sendError(res, "Import record not found", 404);
-    }
-
-    // Check if user is the importer
-    if (importRecord.importerId !== req.user.uid) {
-      return sendError(
-        res,
-        "Unauthorized: You can only remove your own imports",
-        403,
-      );
-    }
-
-    // Use a transaction when possible to restore product quantity and delete import atomically
-    const session = await Import.startSession();
-    try {
-      let transactionResults = null;
-
-      await session.withTransaction(async () => {
-        await Product.findByIdAndUpdate(
-          importRecord.productId,
-          { $inc: { availableQuantity: importRecord.quantity } },
-          { session },
-        );
-
-        await Import.findByIdAndDelete(importId, { session });
-      });
-
-      session.endSession();
-
-      sendSuccess(res, "Import removed successfully", null);
-    } catch (err) {
-      session.endSession();
-      // Fallback: try sequential operations if transactions unsupported
-      try {
-        await Product.findByIdAndUpdate(importRecord.productId, {
-          $inc: { availableQuantity: importRecord.quantity },
-        });
-        await Import.findByIdAndDelete(importId);
-        sendSuccess(res, "Import removed successfully", null);
-      } catch (err2) {
-        next(err2);
-      }
-    }
-  } catch (error) {
-    next(error);
-  }
-};
-
-// Update import quantity
-export const updateImportQuantity = async (req, res, next) => {
-  try {
-    const { importId } = req.validatedParams;
-    const { quantity } = req.validatedData;
-    const importRecord = await Import.findById(importId);
-
-    if (!importRecord) {
-      return sendError(res, "Import record not found", 404);
-    }
-
-    // Check if user is the importer
-    if (importRecord.importerId !== req.user.uid) {
-      return sendError(
-        res,
-        "Unauthorized: You can only update your own imports",
-        403,
-      );
-    }
-
-    const productId = importRecord.productId;
-    const oldQuantity = importRecord.quantity;
-    const quantityDifference = quantity - oldQuantity;
-
-    // If increasing quantity, attempt to atomically decrement product
-    if (quantityDifference > 0) {
-      const updatedProduct = await Product.findOneAndUpdate(
-        { _id: productId, availableQuantity: { $gte: quantityDifference } },
-        { $inc: { availableQuantity: -quantityDifference } },
-        { new: true },
-      );
-
-      if (!updatedProduct) {
-        const existing = await Product.findById(productId).lean();
-        if (!existing) return sendError(res, "Product not found", 404);
-        return sendError(
-          res,
-          `Only ${existing.availableQuantity} additional units available. Requested: ${quantityDifference}`,
-          400,
-        );
-      }
-
-      importRecord.quantity = quantity;
-      importRecord.totalPrice = quantity * importRecord.productPrice;
-      await importRecord.save();
-      return sendSuccess(
-        res,
-        "Import quantity updated successfully",
-        importRecord,
-      );
-    }
-
-    // If decreasing quantity, increment product accordingly and update import
-    if (quantityDifference < 0) {
-      const incAmount = Math.abs(quantityDifference);
-      await Product.findByIdAndUpdate(productId, {
-        $inc: { availableQuantity: incAmount },
-      });
-
-      importRecord.quantity = quantity;
-      importRecord.totalPrice = quantity * importRecord.productPrice;
-      await importRecord.save();
-
-      return sendSuccess(
-        res,
-        "Import quantity updated successfully",
-        importRecord,
-      );
-    }
-
-    // No change
-    sendSuccess(res, "No changes made", importRecord);
-  } catch (error) {
-    next(error);
-  }
-};
-
-// Get imports by product with filtering and pagination
-export const getProductImports = async (req, res, next) => {
-  try {
-    const { productId } = req.params;
-    const queryParams = sanitizeQueryParams(req.query);
-    const { page = 1, limit = 10, sortBy = "createdAt:desc" } = queryParams;
-
-    if (!productId.match(/^[0-9a-fA-F]{24}$/)) {
-      return sendError(res, "Invalid product ID format", 400);
-    }
-
-    // Validate sort parameter
-    if (!isValidSort(sortBy)) {
-      return sendError(
-        res,
-        "Invalid sort parameter. Use format: field:asc or field:desc",
-        400,
-      );
-    }
-
-    const filter = { productId };
-    const sort = buildSort(sortBy);
-    const {
-      skip,
-      limit: paginationLimit,
-      page: paginationPage,
-    } = getPaginationParams(page, limit);
-
-    // Execute queries in parallel
-    const [imports, total] = await Promise.all([
-      Import.find(filter)
-        .populate("productId")
-        .sort(sort)
-        .skip(skip)
-        .limit(paginationLimit)
-        .lean(),
-      Import.countDocuments(filter),
-    ]);
-
-    if (!imports || imports.length === 0) {
-      return sendSuccess(
-        res,
-        "No imports found for this product",
-        formatPaginatedResponse([], total, paginationPage, paginationLimit),
-      );
-    }
-
-    sendSuccess(
-      res,
-      "Product imports retrieved",
-      formatPaginatedResponse(imports, total, paginationPage, paginationLimit),
-    );
-  } catch (error) {
-    next(error);
-  }
+  sendSuccess(res, `Import ${status}`, updated);
 };

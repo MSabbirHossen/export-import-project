@@ -1,174 +1,98 @@
-// Security Utilities
-
 import rateLimit from "express-rate-limit";
+import { sendError } from "./response.js";
 
-// Per-user rate limiter (based on Firebase UID)
-const createUserRateLimiter = (windowMs = 60 * 60 * 1000, max = 100) => {
-  return rateLimit({
-    windowMs,
-    max,
-    keyGenerator: (req) => {
-      // Use Firebase UID if authenticated, otherwise use IP
-      return req.user?.uid || req.ip;
-    },
-    message: "Too many requests from this user, please try again later.",
-    standardHeaders: true,
-    legacyHeaders: false,
-    skip: (req) => {
-      // Skip rate limiting for public endpoints
-      return !req.user;
-    },
-  });
+const isProduction = () => process.env.NODE_ENV === "production";
+const positiveInt = (value, fallback) => {
+  const parsed = Number.parseInt(value, 10);
+  return parsed > 0 ? parsed : fallback;
 };
 
-// Endpoint-specific rate limiters
-const createEndpointRateLimiter = (windowMs = 15 * 60 * 1000, max = 30) => {
-  return rateLimit({
-    windowMs,
-    max,
-    message: "Too many requests to this endpoint, please try again later.",
+const limiter = (options) =>
+  rateLimit({
     standardHeaders: true,
     legacyHeaders: false,
+    handler: (req, res) =>
+      sendError(res, "Too many requests. Wait a moment and try again.", 429),
+    ...options,
   });
+
+// How many proxies sit in front of the app. Without this every visitor behind
+// the platform's proxy shares one IP address, and so one rate limit.
+export const getTrustProxy = () => {
+  if (process.env.TRUST_PROXY !== undefined) {
+    return positiveInt(process.env.TRUST_PROXY, false);
+  }
+  return isProduction() ? 1 : false;
 };
 
-// Write operation rate limiter (stricter)
-const writeOperationLimiter = rateLimit({
-  windowMs: 60 * 60 * 1000, // 1 hour
-  max: 100, // 100 write operations per hour per user
-  keyGenerator: (req) => req.user?.uid || req.ip,
-  message: "Too many write operations, please try again later.",
-  skip: (req) => !req.user || req.method === "GET",
-});
+export const createGlobalLimiter = () =>
+  limiter({
+    windowMs: positiveInt(process.env.RATE_LIMIT_WINDOW_MS, 15 * 60 * 1000),
+    limit: positiveInt(process.env.RATE_LIMIT_MAX_REQUESTS, 1000),
+  });
 
-// Search/read operation limiter (more lenient)
-const readOperationLimiter = rateLimit({
-  windowMs: 60 * 1000, // 1 minute
-  max: 60, // 60 read operations per minute
-  keyGenerator: (req) => req.user?.uid || req.ip,
-  message: "Too many read operations, please try again later.",
-  skip: (req) => req.method !== "GET",
-});
+// Must run after verifyAuth: it counts per signed-in user.
+export const createWriteLimiter = () =>
+  limiter({
+    windowMs: 60 * 60 * 1000,
+    limit: positiveInt(process.env.RATE_LIMIT_MAX_WRITES, 100),
+    keyGenerator: (req) => req.user.uid,
+  });
 
-const getAllowedOrigins = () => {
-  const configuredOrigins = [
+// For endpoints that scan or export a lot of data.
+export const createHeavyLimiter = () =>
+  limiter({ windowMs: 15 * 60 * 1000, limit: 30 });
+
+const PRODUCTION_ORIGINS = [
+  "https://import-export-hub-client.vercel.app",
+  "https://import-export-hub-bf41a.web.app",
+  "https://import-export-hub-bf41a.firebaseapp.com",
+];
+
+const LOCAL_ORIGIN = /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/;
+const PREVIEW_ORIGIN =
+  /^https:\/\/import-export-hub-client-[a-z0-9-]+\.vercel\.app$/;
+
+export const isAllowedOrigin = (origin) => {
+  const configured = [
     process.env.FRONTEND_URL,
     process.env.FRONTEND_URLS,
     process.env.ALLOWED_ORIGINS,
   ]
     .filter(Boolean)
     .flatMap((value) => value.split(","))
-    .map((origin) => origin.trim())
-    .filter(Boolean);
+    .map((value) => value.trim().replace(/\/$/, ""))
+    .filter((value) => !(isProduction() && LOCAL_ORIGIN.test(value)));
 
-  return [
-    ...configuredOrigins,
-    "http://localhost:5173",
-    "http://127.0.0.1:5173",
-    "http://localhost:3000",
-    "http://127.0.0.1:3000",
-    "http://localhost:5000",
-    "https://import-export-hub-client.vercel.app",
-    "https://import-export-hub-bf41a.web.app",
-    "https://import-export-hub-bf41a.firebaseapp.com",
-  ];
+  return (
+    PRODUCTION_ORIGINS.includes(origin) ||
+    configured.includes(origin) ||
+    (!isProduction() && LOCAL_ORIGIN.test(origin)) ||
+    (process.env.ALLOW_VERCEL_PREVIEWS === "true" &&
+      PREVIEW_ORIGIN.test(origin))
+  );
 };
 
-// CORS security configuration
-const corsSecurityConfig = {
-  origin: (origin, callback) => {
-    const allowedOrigins = getAllowedOrigins();
-
-    // Allow curl, server-to-server, and direct browser navigation requests.
-    if (!origin) {
-      return callback(null, true);
-    }
-
-    if (allowedOrigins.includes(origin)) {
-      return callback(null, true);
-    }
-
-    if (
-      process.env.ALLOW_VERCEL_PREVIEWS === "true" &&
-      /^https:\/\/[a-z0-9-]+\.vercel\.app$/i.test(origin)
-    ) {
-      return callback(null, true);
-    }
-
-    console.warn("CORS blocked origin:", origin);
-    return callback(new Error("Not allowed by CORS"), false);
-  },
-
-  credentials: true,
-
-  optionsSuccessStatus: 200,
-
-  methods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-
+// Unknown origins get no CORS headers, so browsers block the response.
+export const corsSecurityConfig = {
+  origin: (origin, callback) =>
+    callback(null, !origin || isAllowedOrigin(origin)),
+  methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
   allowedHeaders: ["Content-Type", "Authorization"],
-
-  maxAge: 86400, // 24 hours
+  exposedHeaders: ["Content-Disposition", "X-Request-Id"],
+  maxAge: 86400,
 };
 
-// Helmet security headers configuration
-const helmetConfig = {
+export const helmetConfig = {
   contentSecurityPolicy: {
     directives: {
       defaultSrc: ["'self'"],
       styleSrc: ["'self'", "'unsafe-inline'"],
       scriptSrc: ["'self'"],
       imgSrc: ["'self'", "data:", "https:"],
+      frameAncestors: ["'none'"],
     },
   },
-  hsts: {
-    maxAge: 31536000, // 1 year
-    includeSubDomains: true,
-    preload: true,
-  },
-  frameguard: {
-    action: "deny",
-  },
-  noSniff: true,
-  xssFilter: true,
-};
-
-// Check if IP is blocked
-const isIPBlocked = (ip, blockedIPs = []) => {
-  return blockedIPs.includes(ip);
-};
-
-// Sanitize request data
-const sanitizeRequest = (req) => {
-  // Log suspicious patterns
-  const body = JSON.stringify(req.body);
-
-  // Check for common attack patterns
-  const suspiciousPatterns = [
-    /<script[^>]*>/gi,
-    /javascript:/gi,
-    /on\w+\s*=/gi,
-    /union\s+select/gi,
-    /drop\s+table/gi,
-    /insert\s+into/gi,
-  ];
-
-  for (const pattern of suspiciousPatterns) {
-    if (pattern.test(body)) {
-      console.warn(`Suspicious request pattern detected from IP: ${req.ip}`);
-      return false;
-    }
-  }
-
-  return true;
-};
-
-export {
-  createUserRateLimiter,
-  createEndpointRateLimiter,
-  writeOperationLimiter,
-  readOperationLimiter,
-  corsSecurityConfig,
-  helmetConfig,
-  isIPBlocked,
-  sanitizeRequest,
+  crossOriginResourcePolicy: { policy: "cross-origin" },
+  frameguard: { action: "deny" },
 };

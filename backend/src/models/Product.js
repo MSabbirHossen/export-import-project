@@ -2,143 +2,61 @@ import mongoose from "mongoose";
 
 const productSchema = new mongoose.Schema(
   {
-    name: {
-      type: String,
-      trim: true,
-      maxlength: [100, "Product name cannot exceed 100 characters"],
-    },
-    productName: {
-      type: String,
-      trim: true,
-      maxlength: [100, "Product name cannot exceed 100 characters"],
-    },
-    image: {
-      type: String,
-    },
-    images: [String],
-    price: {
-      type: Number,
-      min: [0, "Price cannot be negative"],
-    },
-    unitPrice: {
-      type: Number,
-      min: [0, "Price cannot be negative"],
-    },
-    currency: {
-      type: String,
-      trim: true,
-      default: "USD",
-    },
-    originCountry: {
-      type: String,
-      trim: true,
-    },
-    country: {
-      type: String,
-      trim: true,
-    },
-    rating: {
-      type: Number,
-      min: [0, "Rating cannot be less than 0"],
-      max: [5, "Rating cannot exceed 5"],
-      default: 5,
-    },
-    availableQuantity: {
-      type: Number,
-      min: [0, "Quantity cannot be negative"],
-      default: 0,
-    },
-    quantity: {
-      type: Number,
-      min: [0, "Quantity cannot be negative"],
-      default: 0,
-    },
-    unit: {
-      type: String,
-      trim: true,
-      default: "unit",
-    },
-    exporterId: {
-      type: String,
-      required: [true, "Exporter ID (Firebase UID) is required"],
-    },
-    exporterName: {
-      type: String,
-      trim: true,
-    },
-    description: {
-      type: String,
-      trim: true,
-      default: "",
-    },
-    category: {
-      type: String,
-      trim: true,
-      default: "General",
-    },
-    specifications: {
-      type: mongoose.Schema.Types.Mixed,
-      default: {},
-    },
+    name: { type: String, trim: true, required: true, maxlength: 100 },
+    image: { type: String, required: true },
+    price: { type: Number, required: true, min: 0 },
+    currency: { type: String, trim: true, default: "USD" },
+    originCountry: { type: String, trim: true, required: true },
+    // The only stock number. Imports change it atomically.
+    availableQuantity: { type: Number, required: true, min: 0 },
+    unit: { type: String, trim: true, default: "unit" },
+    exporterId: { type: String, required: true }, // Firebase UID
+    exporterName: { type: String, trim: true },
+    description: { type: String, trim: true, default: "" },
+    category: { type: String, trim: true, default: "General" },
+    specifications: { type: mongoose.Schema.Types.Mixed, default: {} },
+
+    // Written by older versions. Read as a fallback by serializeProduct and
+    // copied into the fields above by scripts/migrate.js.
+    productName: String,
+    images: { type: [String], default: undefined },
+    unitPrice: Number,
+    country: String,
+    quantity: Number,
+    rating: Number,
   },
-  {
-    timestamps: true,
-    indexes: [
-      { name: 1 }, // Search by product name
-      { productName: 1 }, // Search by legacy product name
-      { exporterId: 1 }, // Filter by exporter
-      { createdAt: -1 }, // Sort latest first
-      { price: 1 }, // Sort by price
-      { unitPrice: 1 }, // Sort by legacy price
-    ],
-  },
+  { timestamps: true },
 );
 
-productSchema.pre("validate", function normalizeProductFields(next) {
-  const firstImage = Array.isArray(this.images) ? this.images[0] : undefined;
-
-  this.name = this.name || this.productName;
-  this.productName = this.productName || this.name;
-  this.image = this.image || firstImage;
-  this.images = this.images?.length
-    ? this.images
-    : this.image
-      ? [this.image]
-      : [];
-  this.price = this.price ?? this.unitPrice;
-  this.unitPrice = this.unitPrice ?? this.price;
-  this.originCountry = this.originCountry || this.country;
-  this.country = this.country || this.originCountry;
-
-  if (this.quantity !== undefined && !this.isModified("availableQuantity")) {
-    this.availableQuantity = this.quantity;
-  }
-
-  if (this.availableQuantity !== undefined && !this.isModified("quantity")) {
-    this.quantity = this.availableQuantity;
-  }
-
-  next();
-});
-
-// Index for product search
-productSchema.index({
-  name: "text",
-  productName: "text",
-  description: "text",
-});
-
-// Virtual for total imports count (can be aggregated if needed)
-productSchema.virtual("imports", {
-  ref: "Import",
-  localField: "_id",
-  foreignField: "productId",
-  count: true,
-});
-
-// Ensure virtuals are included in JSON
-productSchema.set("toJSON", { virtuals: true });
+productSchema.index({ createdAt: -1 });
+productSchema.index({ exporterId: 1, createdAt: -1 });
+productSchema.index({ category: 1, createdAt: -1 });
+productSchema.index({ price: 1 });
 
 const Product = mongoose.model("Product", productSchema);
 
 export default Product;
+
+// One public shape for products, whichever version of the app wrote them.
+export const serializeProduct = (product) => {
+  if (!product) return product;
+  const p = typeof product.toObject === "function" ? product.toObject() : product;
+
+  return {
+    _id: p._id,
+    name: p.name || p.productName || "Untitled product",
+    image: p.image || p.images?.[0] || "",
+    price: p.price ?? p.unitPrice ?? 0,
+    currency: p.currency || "USD",
+    originCountry: p.originCountry || p.country || "",
+    availableQuantity: p.availableQuantity ?? p.quantity ?? 0,
+    unit: p.unit || "unit",
+    category: p.category || "General",
+    description: p.description || "",
+    specifications: p.specifications || {},
+    exporterId: p.exporterId,
+    exporterName: p.exporterName || "",
+    createdAt: p.createdAt,
+    updatedAt: p.updatedAt,
+  };
+};

@@ -1,7 +1,15 @@
+import { IMPORT_STATUSES } from "../models/Import.js";
+
 /**
  * Filter and Pagination Utilities
  * Handles complex filtering, sorting, and pagination for API queries
  */
+
+// User text must never reach MongoDB as a pattern: "(" would crash the query and
+// a crafted pattern could tie up the database.
+export const escapeRegex = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+const exactly = (text) => new RegExp(`^${escapeRegex(text)}$`, "i");
 
 /**
  * Build filter object for MongoDB query
@@ -22,19 +30,14 @@ export const buildProductFilter = (filterParams) => {
     }
   }
 
-  // Rating filter
-  if (filterParams.minRating) {
-    filter.rating = { $gte: parseFloat(filterParams.minRating) };
-  }
-
   // Origin country filter
   if (filterParams.country) {
-    filter.originCountry = new RegExp(filterParams.country, "i");
+    filter.originCountry = exactly(filterParams.country);
   }
 
   // Category filter
   if (filterParams.category) {
-    filter.category = new RegExp(filterParams.category, "i");
+    filter.category = exactly(filterParams.category);
   }
 
   // Availability filter
@@ -139,7 +142,7 @@ export const buildImportFilter = (filterParams) => {
 
 /**
  * Build sort object based on sortBy parameter
- * @param {string} sortBy - Sort field and direction (e.g., "price:asc", "rating:desc")
+ * @param {string} sortBy - Sort field and direction (e.g., "price:asc")
  * @returns {Object} MongoDB sort query
  */
 export const buildSort = (sortBy = "createdAt:desc") => {
@@ -149,7 +152,6 @@ export const buildSort = (sortBy = "createdAt:desc") => {
   const [field, direction] = sortBy.split(":");
   const validFields = [
     "price",
-    "rating",
     "createdAt",
     "name",
     "availableQuantity",
@@ -164,6 +166,9 @@ export const buildSort = (sortBy = "createdAt:desc") => {
     sort.createdAt = -1;
   }
 
+  // Ties need a fixed order or items repeat across pages.
+  sort._id = -1;
+
   return sort;
 };
 
@@ -175,10 +180,10 @@ export const buildSort = (sortBy = "createdAt:desc") => {
  */
 export const getPaginationParams = (page = 1, limit = 10) => {
   // Validate page
-  const pageNum = Math.max(1, Math.floor(page));
+  const pageNum = Math.max(1, Math.floor(page) || 1);
 
   // Validate and limit page size
-  let limitNum = Math.floor(limit);
+  let limitNum = Math.floor(limit) || 10;
   limitNum = Math.max(1, Math.min(limitNum, 100)); // Max 100 items per page
 
   const skip = (pageNum - 1) * limitNum;
@@ -224,70 +229,17 @@ export const buildSearchFilter = (searchQuery) => {
 
   const query = searchQuery.trim();
 
-  // Use $or for multiple field search
+  const pattern = new RegExp(escapeRegex(query), "i");
+
   filter.$or = [
-    { name: { $regex: query, $options: "i" } },
-    { description: { $regex: query, $options: "i" } },
-    { category: { $regex: query, $options: "i" } },
-    { originCountry: { $regex: query, $options: "i" } },
+    { name: pattern },
+    { productName: pattern },
+    { description: pattern },
+    { category: pattern },
+    { originCountry: pattern },
   ];
 
   return filter;
-};
-
-/**
- * Combine search and filter into single query
- * @param {string} search - Search query
- * @param {Object} filters - Filter parameters
- * @param {string} type - 'product' or 'import'
- * @returns {Object} Combined MongoDB filter
- */
-export const buildCompleteFilter = (search, filters, type = "product") => {
-  let query = {};
-
-  // Add search filter
-  if (search && search.trim() !== "") {
-    const searchFilter = buildSearchFilter(search);
-    query = { ...query, ...searchFilter };
-  }
-
-  // Add type-specific filters
-  const filterObj =
-    type === "import"
-      ? buildImportFilter(filters)
-      : buildProductFilter(filters);
-
-  // Merge filters
-  if (Object.keys(filterObj).length > 0) {
-    if (query.$or) {
-      // If we have search query, wrap filters
-      query = { $and: [{ $or: query.$or }, filterObj] };
-    } else {
-      query = { ...query, ...filterObj };
-    }
-  }
-
-  return query;
-};
-
-/**
- * Apply multiple filters with proper AND/OR logic
- * @param {Object} filterParams - Individual filter objects
- * @returns {Object} Merged filter with proper logic
- */
-export const mergeFilters = (...filterParams) => {
-  const nonEmptyFilters = filterParams.filter((f) => Object.keys(f).length > 0);
-
-  if (nonEmptyFilters.length === 0) {
-    return {};
-  }
-
-  if (nonEmptyFilters.length === 1) {
-    return nonEmptyFilters[0];
-  }
-
-  // Merge multiple filters with AND logic
-  return { $and: nonEmptyFilters };
 };
 
 /**
@@ -295,8 +247,16 @@ export const mergeFilters = (...filterParams) => {
  * @param {Object} queryParams - Query parameters from request
  * @returns {Object} Sanitized query parameters
  */
-export const sanitizeQueryParams = (queryParams) => {
+export const sanitizeQueryParams = (rawParams) => {
   const sanitized = {};
+
+  // ?a=1&a=2 arrives as an array; use the first value.
+  const queryParams = Object.fromEntries(
+    Object.entries(rawParams).map(([key, value]) => [
+      key,
+      Array.isArray(value) ? value[0] : value,
+    ]),
+  );
 
   if (queryParams.page) {
     sanitized.page = Math.max(1, parseInt(queryParams.page) || 1);
@@ -310,7 +270,7 @@ export const sanitizeQueryParams = (queryParams) => {
   }
 
   if (queryParams.search) {
-    sanitized.search = queryParams.search.toString().substring(0, 200);
+    sanitized.search = queryParams.search.toString().substring(0, 100);
   }
 
   if (queryParams.sortBy) {
@@ -325,13 +285,6 @@ export const sanitizeQueryParams = (queryParams) => {
     sanitized.maxPrice = Math.max(0, parseFloat(queryParams.maxPrice) || 0);
   }
 
-  if (queryParams.minRating) {
-    sanitized.minRating = Math.max(
-      0,
-      Math.min(5, parseFloat(queryParams.minRating) || 0),
-    );
-  }
-
   if (queryParams.country) {
     sanitized.country = queryParams.country.toString().substring(0, 100);
   }
@@ -341,8 +294,7 @@ export const sanitizeQueryParams = (queryParams) => {
   }
 
   if (queryParams.status) {
-    const validStatuses = ["pending", "confirmed", "shipped", "delivered"];
-    if (validStatuses.includes(queryParams.status)) {
+    if (IMPORT_STATUSES.includes(queryParams.status)) {
       sanitized.status = queryParams.status;
     }
   }
@@ -399,7 +351,6 @@ export const isValidSort = (sortBy) => {
   const [field, direction] = sortBy.split(":");
   const validFields = [
     "price",
-    "rating",
     "createdAt",
     "name",
     "availableQuantity",
@@ -411,19 +362,3 @@ export const isValidSort = (sortBy) => {
   return validFields.includes(field) && validDirections.includes(direction);
 };
 
-/**
- * Build aggregation pipeline for advanced analytics
- * @param {Object} filters - Filter parameters
- * @returns {Array} MongoDB aggregation pipeline
- */
-export const buildAggregationPipeline = (filters) => {
-  const pipeline = [];
-
-  // Add match stage
-  const filterObj = buildProductFilter(filters);
-  if (Object.keys(filterObj).length > 0) {
-    pipeline.push({ $match: filterObj });
-  }
-
-  return pipeline;
-};
