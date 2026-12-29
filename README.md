@@ -4,6 +4,10 @@ A marketplace where exporters list stock and importers request it. An import hol
 
 Live site: https://import-export-hub-client.vercel.app
 
+| Light | Dark |
+| --- | --- |
+| ![ImportHub home page in the light theme](./docs/screenshots/home-light.png) | ![ImportHub home page in the dark theme](./docs/screenshots/home-dark.png) |
+
 | Folder | What it is |
 | --- | --- |
 | `backend/` | API: Node 22, Express, MongoDB, Firebase Admin ([README](./backend/README.md)) |
