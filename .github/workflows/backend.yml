@@ -21,4 +21,8 @@ jobs:
           cache-dependency-path: backend/package-lock.json
       - run: npm ci
       - run: npm test
+      # Vercel cannot require() ES modules. The jose override in package.json
+      # exists for this; without it every request to the live API fails.
+      - name: Loads under Vercel's module rules
+        run: node --no-experimental-require-module -e 'import("./src/app.js").catch((e) => { console.error(e); process.exit(1); })'
       - run: npm audit --omit=dev --audit-level=high
