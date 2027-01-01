@@ -16,7 +16,7 @@ Live site: https://import-export-hub-client.vercel.app
 ## Get the code
 
 ```bash
-git clone --recurse-submodules https://github.com/MSabbirHossen/export-import-project.git
+git clone --recurse-submodules https://github.com/sabb1rhossen/export-import-project.git
 ```
 
 Already cloned it without the website? Run `git submodule update --init`.
